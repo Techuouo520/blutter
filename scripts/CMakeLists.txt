@@ -88,11 +88,24 @@ if (MSVC)
 	string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS})
 	# remove compiler RTTI option
 	string(REPLACE "/GR" "" CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS})
-	# Dart 3.11+ uses __VA_OPT__ which needs the conforming preprocessor
-	# /utf-8 so MSVC reads the UTF-8 sources correctly on non-UTF-8 codepages (e.g. GBK)
+	# /utf-8 so MSVC reads UTF-8 sources correctly on non-UTF-8 codepages (e.g. GBK)
 	set(cc_opts
-		/Oy /GR- /EHs-c- /Zc:preprocessor /utf-8
+		/Oy /GR- /EHs-c- /utf-8
 	)
+	# Enable /Zc:preprocessor only when Dart headers use __VA_OPT__ without legacy MSVC comma-swallowing FATAL
+	file(READ "${PROJECT_SOURCE_DIR}/runtime/platform/assert.h" _dart_assert_h)
+	string(FIND "${_dart_assert_h}" "Fail(format, __VA_ARGS__)" _legacy_msvc_fatal)
+	if (_legacy_msvc_fatal EQUAL -1)
+		file(GLOB _dart_platform_headers "${PROJECT_SOURCE_DIR}/runtime/platform/*.h")
+		foreach(_hdr ${_dart_platform_headers})
+			file(READ "${_hdr}" _hdr_content)
+			string(FIND "${_hdr_content}" "__VA_OPT__" _has_va_opt)
+			if (NOT _has_va_opt EQUAL -1)
+				list(APPEND cc_opts /Zc:preprocessor)
+				break()
+			endif()
+		endforeach()
+	endif()
 else()
 	set(cc_opts
 		-O3 -fno-ident -fdata-sections -ffunction-sections
