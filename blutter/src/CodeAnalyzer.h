@@ -80,6 +80,7 @@ struct FnParamInfo {
 	explicit FnParamInfo(std::string name) : name(std::move(name)) {}
 
 	std::string ToString() const;
+	std::string ToSignatureString() const;
 };
 
 struct FnParams {
@@ -94,6 +95,7 @@ struct FnParams {
 	FnParamInfo* findValReg(A64::Register reg);
 	bool movValReg(A64::Register dstReg, A64::Register srcReg);
 	std::string ToString() const;
+	std::string ToSignatureString(bool skipThis = false) const;
 
 	uint8_t numFixedParam{ 0 };
 	bool isNamedParam{ false };

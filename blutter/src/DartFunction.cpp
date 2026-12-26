@@ -235,7 +235,20 @@ void DartFunction::PrintHead(std::ostream& of) const
 	}
 
 	if (sig.IsNull()) {
+#ifndef NO_CODE_ANALYSIS
+		if (analyzedData != nullptr && (analyzedData->returnType != nullptr || !analyzedData->params.empty())) {
+			const std::string retStr = analyzedData->returnType ? analyzedData->returnType->ToString() : "_";
+			const std::string paramStr = analyzedData->params.empty()
+				? "/* No info */"
+				: analyzedData->params.ToSignatureString(!is_static && !is_closure);
+			of << retStr << " " << name << "(" << paramStr << ")";
+		}
+		else {
+			of << "_ " << name << "(/* No info */)";
+		}
+#else
 		of << "_ " << name << "(/* No info */)";
+#endif
 	}
 	else {
 		dart::ZoneTextBuffer buffer(zone);

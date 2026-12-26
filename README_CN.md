@@ -9,14 +9,14 @@ https://github.com/worawit/blutter
 
 由 [Techuouo520](https://github.com/Techuouo520) 维护。
 
-## 本分支改动
+## 特性
 
-- Dart 3.13+ 单快照支持（`_kDartSnapshotData` / `_kDartSnapshotText`），修复 Windows MSVC 编译问题（`/utf-8`、按需 `/Zc:preprocessor`、ICU 73）
-- IL 折叠：`Map._fromLiteral`、`_StringBase._interpolate`（支持跨分支部分折叠）、`_interpolateSingle`，以及带位置/命名/泛型参数的调用摘要
-- 匿名闭包追踪：`AllocateClosure` 处标注闭包入口和捕获的 `Context` 槽位，闭包体内回标 `/* ctx.<name> */`
-- IDA 脚本拆分：`addNames.py` 只跑函数名、闭包 Xref 和折叠注释（批量写入期间暂停自动分析）；`applyStructs.py` 单独放结构体应用，兼容 IDA 7/8/9（`ida_typeinf`）
-- 反向索引导出：生成 `xref_strings.json` 和 `xref_calls.json`，并将 `xref_query.py` 复制到输出目录
-- 快照哈希不匹配提示、压缩指针 `Array::data_offset()` 派生、多层输出目录、空 `GetFunction()` 判空及回归测试
+- 支持 Dart 3.13 / 3.14 单快照格式，同时兼容旧版双快照格式
+- IL 表达式折叠：自动还原 `Map._fromLiteral`（含空 Map 与跨分支部分折叠）、字符串插值（`_interpolate` / `_interpolateSingle`）以及带位置、命名、泛型参数的函数调用
+- 函数签名回填：根据参数分析结果自动补全函数头参数（含命名参数 `{...}`）和返回类型，替代原本的 `/* No info */`
+- 匿名闭包追踪：在 `AllocateClosure` 处标注闭包入口地址与捕获的 `Context` 槽位，并在闭包体内回标 `/* ctx.<name> */`
+- IDA 脚本增强：兼容 IDA 7/8/9，拆分为高速导入函数名、闭包 Xref 与折叠注释的 `addNames.py`，以及可选结构体脚本 `applyStructs.py`
+- 反向索引与查询：导出字符串引用（`xref_strings.json`）与函数调用图（`xref_calls.json`），并在输出目录附带查询脚本 `xref_query.py`
 
 ## 环境要求
 

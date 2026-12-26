@@ -124,6 +124,18 @@ std::string FnParamInfo::ToString() const
 	return txt;
 }
 
+std::string FnParamInfo::ToSignatureString() const
+{
+	std::string txt = type ? type->ToString() : "dynamic";
+	txt += ' ';
+	txt += name.empty() ? "_" : name;
+	if (val) {
+		txt += " = ";
+		txt += val->ToString();
+	}
+	return txt;
+}
+
 FnParamInfo* FnParams::findValReg(A64::Register reg)
 {
 	for (auto& param : params) {
@@ -160,5 +172,28 @@ std::string FnParams::ToString() const
 	if (numFixedParam < params.size())
 		txt += isNamedParam ? '}' : ']';
 
+	return txt;
+}
+
+std::string FnParams::ToSignatureString(bool skipThis) const
+{
+	std::string txt;
+	size_t start = 0;
+	if (skipThis && numFixedParam > 0 && !params.empty() && params[0].name == "this")
+		start = 1;
+	bool first = true;
+	bool openedOptional = false;
+	for (size_t i = start; i < params.size(); i++) {
+		if (!first)
+			txt += ", ";
+		first = false;
+		if (i == numFixedParam) {
+			txt += isNamedParam ? '{' : '[';
+			openedOptional = true;
+		}
+		txt += params[i].ToSignatureString();
+	}
+	if (openedOptional)
+		txt += isNamedParam ? '}' : ']';
 	return txt;
 }

@@ -223,13 +223,17 @@ static void testInvalidationOnBranchAndIncomplete() {
 	eng.OnStackStoreSp(0, 0, "r0");
 	expectNone(eng.OnCall("Map._fromLiteral", "[dart:core] Map::Map._fromLiteral"), "branch_reset");
 
-	eng.OnLoadValue(2, "8", false, {}, 8); // expects 4 slots
+	eng.OnLoadValue(2, "8", false, {}, 8); // expects 4 slots, 2 populated
 	eng.OnCall("AllocateArray", "AllocateArrayStub");
 	eng.OnLoadValue(16, "\"k\"", true, "k");
 	eng.OnStoreArrayElement(0, 0, 16, "r16");
 	eng.OnStoreField(0, 0x13, 1, "r1");
 	eng.OnStackStoreSp(0, 0, "r0");
-	expectNone(eng.OnCall("Map._fromLiteral", "[dart:core] Map::Map._fromLiteral"), "incomplete_map");
+	expectEq(eng.OnCall("Map._fromLiteral", "[dart:core] Map::Map._fromLiteral"), "{\"k\": r1, <?>: <?>}", false, "partial_map");
+
+	eng.OnLoadEmptyArray(16);
+	eng.OnStackStoreSp(0, 16, "r16");
+	expectEq(eng.OnCall("Map._fromLiteral", "[dart:core] Map::Map._fromLiteral"), "{}", false, "empty_array_map");
 }
 
 static void testInterpolateAcrossBranchAndMissingSlot() {

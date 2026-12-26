@@ -9,14 +9,14 @@ https://github.com/worawit/blutter
 
 Maintained by [Techuouo520](https://github.com/Techuouo520).
 
-## Changes in This Fork
+## Features
 
-- Dart 3.13+ single-snapshot support (`_kDartSnapshotData` / `_kDartSnapshotText`), plus Windows MSVC build fixes (`/utf-8`, conditional `/Zc:preprocessor`, ICU 73)
-- IL folding for `Map._fromLiteral`, `_StringBase._interpolate` (including cross-branch partial folding), `_interpolateSingle`, and `ArgumentsDescriptor` call arguments (positional, named, generic)
-- Anonymous closure summary at `AllocateClosure` with entry address and captured `Context` slots, plus `/* ctx.<name> */` annotations inside closure bodies
-- IDA scripts split into `addNames.py` (function names, closure Xrefs, folded comments, auto-analysis paused during batch edits) and optional `applyStructs.py` (supports IDA 7/8/9 via `ida_typeinf`)
-- Reverse xref export (`xref_strings.json`, `xref_calls.json`) with standalone `xref_query.py` copied into the output directory
-- Snapshot hash mismatch warning, derived `Array::data_offset()` for compressed pointers, nested output directory creation, null `GetFunction()` guards, and regression tests
+- Supports Dart 3.13 / 3.14 single-snapshot binaries alongside legacy dual-snapshot binaries
+- IL expression folding for `Map._fromLiteral` (including empty `{}` and cross-branch partial maps), string interpolation (`_interpolate` / `_interpolateSingle`), and calls with positional, named, and generic arguments
+- Function signature inference that backfills parameter lists (including `{named}` params) and return types in function headers instead of `/* No info */`
+- Anonymous closure tracking at `AllocateClosure` with entry addresses, captured `Context` slots, and `/* ctx.<name> */` annotations inside closure bodies
+- Enhanced IDA 7/8/9 scripts split into fast `addNames.py` (names, closure Xrefs, folded comments) and optional `applyStructs.py`
+- Reverse xref export (`xref_strings.json`, `xref_calls.json`) with a standalone `xref_query.py` CLI copied into the output directory
 
 ## Requirements
 

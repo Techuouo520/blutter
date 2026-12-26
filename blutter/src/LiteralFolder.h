@@ -157,6 +157,17 @@ public:
 		regs[dstReg] = std::move(val);
 	}
 
+	void OnLoadEmptyArray(int dstReg) {
+		if (dstReg < 0)
+			return;
+		const int arrId = static_cast<int>(arrays.size());
+		arrays.push_back(TrackedArray{ 0, {} });
+		TrackedVal val;
+		val.expr = "[]";
+		val.arrayId = arrId;
+		regs[dstReg] = std::move(val);
+	}
+
 	void OnMoveReg(int dstReg, int srcReg, const char* srcRegName) {
 		if (dstReg < 0)
 			return;
@@ -604,19 +615,30 @@ private:
 		if (arrId < 0 || arrId >= static_cast<int>(arrays.size()))
 			return std::nullopt;
 		const auto& arr = arrays[arrId];
-		const auto countOpt = resolveArrayCount(arr);
-		if (!countOpt.has_value())
+		if (arr.expectedLen == 0)
+			return std::string("{}");
+		if (arr.elements.empty())
 			return std::nullopt;
-		const int64_t count = *countOpt;
-		if ((count & 1) != 0)
+		int64_t count = arr.expectedLen;
+		if (count < 0) {
+			int64_t maxIdx = -1;
+			for (const auto& kv : arr.elements) {
+				if (kv.first > maxIdx)
+					maxIdx = kv.first;
+			}
+			count = maxIdx + 1;
+		}
+		if (count <= 0 || count > kMaxFoldElements || (count & 1) != 0)
 			return std::nullopt;
 		std::string out = "{";
 		for (int64_t i = 0; i < count; i += 2) {
 			if (i > 0)
 				out += ", ";
-			out += arr.elements.at(i).expr;
+			auto kIt = arr.elements.find(i);
+			auto vIt = arr.elements.find(i + 1);
+			out += (kIt != arr.elements.end()) ? kIt->second.expr : "<?>";
 			out += ": ";
-			out += arr.elements.at(i + 1).expr;
+			out += (vIt != arr.elements.end()) ? vIt->second.expr : "<?>";
 		}
 		out += "}";
 		return out;

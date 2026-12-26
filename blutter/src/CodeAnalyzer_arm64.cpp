@@ -3971,6 +3971,10 @@ void FunctionAnalyzer::foldLiteralPatterns()
 							engine.OnStackLoadSp(static_cast<int>(dst), a64.operands[1].mem.disp);
 							break;
 						}
+						if (a64.operands[1].mem.base == CSREG_DART_THR && GetThreadOffsetName(a64.operands[1].mem.disp) == "empty_array") {
+							engine.OnLoadEmptyArray(static_cast<int>(dst));
+							break;
+						}
 					}
 					engine.OnClobberReg(static_cast<int>(dst));
 				}
