@@ -15,7 +15,7 @@ Maintained by [Techuouo520](https://github.com/Techuouo520).
 - IL expression folding for `Map._fromLiteral` (including empty `{}` and cross-branch partial maps), `List` literals (`AllocateGrowableArray`), string interpolation (`_interpolate` / `_interpolateSingle`), `async`/`await`/`yield` suspension flow summaries, and calls with positional, named, and generic arguments
 - Function signature inference that backfills parameter lists (including `{named}` params) and return types in function headers instead of `/* No info */`
 - Anonymous closure tracking at `AllocateClosure` with entry addresses, captured `Context` slots, and `/* ctx.<name> */` annotations inside closure bodies
-- Enhanced IDA 7/8/9 scripts split into fast `addNames.py` (names, closure Xrefs, folded comments) and optional `applyStructs.py`
+- Enhanced IDA 7/8/9 scripts: fast `addNames.py` (function boundary repair, names, function header comments, Object Pool `PP` comments, `.dart_pp_str` Shift+F12 strings with data Xrefs, closure Xrefs, folded comments), interactive `blutter_search.py` chooser, and optional `applyStructs.py`
 - Reverse xref export (`xref_strings.json`, `xref_calls.json`) with a standalone `xref_query.py` CLI copied into the output directory
 
 ## Requirements
@@ -64,6 +64,7 @@ cd out_dir
 python xref_query.py --str "service/finds/playlist"
 python xref_query.py --func delPlaylist
 python xref_query.py --callers delPlaylist --depth 3
+python xref_query.py --frida delPlaylist
 ```
 
 ## Output
@@ -74,7 +75,8 @@ python xref_query.py --callers delPlaylist --depth 3
 | `pp.txt` | Object Pool dump |
 | `objs.txt` | Nested Object Pool dump |
 | `blutter_frida.js` | Frida script template |
-| `ida_script/addNames.py` | Function names, closure Xrefs, and folded comments |
+| `ida_script/addNames.py` | Function boundaries/names, header comments, `PP` comments, Shift+F12 strings, closure Xrefs, and folded comments |
+| `ida_script/blutter_search.py` | Interactive IDA chooser for `xref_strings.json` and `xref_calls.json` with jump-to-EA |
 | `ida_script/applyStructs.py` | Optional `DartThread` / `DartObjectPool` structs (IDA 7/8/9) |
 | `xref_strings.json` | String -> referencing functions |
 | `xref_calls.json` | Function -> `callers` / `callees` (`call` and `closure` edges) |

@@ -79,6 +79,32 @@ def trace_callers(calls: dict, start_addr: str, max_depth: int, limit_per_node: 
     return lines
 
 
+def format_frida_hook(addr: str, name: str, file_path: str = "", arg_count: int = 3) -> str:
+    safe_name = name.replace("\\", "\\\\").replace("'", "\\'")
+    header = f"// {name} @ {addr}" + (f" ({file_path})" if file_path else "")
+    return "\n".join([
+        header,
+        f"Interceptor.attach(libapp.add({addr}), {{",
+        "    onEnter: function () {",
+        "        init(this.context);",
+        f"        console.log('[+] {safe_name} @ {addr}');",
+        f"        for (let i = 0; i < {max(0, arg_count)}; i++) {{",
+        "            try {",
+        "                const [tptr, cls, val] = getTaggedObjectValue(getArg(this.context, i));",
+        "                console.log(`  arg[${i}] ${cls.name}@${tptr.toString().slice(2)} =`, JSON.stringify(val));",
+        "            } catch (e) {}",
+        "        }",
+        "    },",
+        "    onLeave: function () {",
+        "        try {",
+        "            const [tptr, cls, val] = getTaggedObjectValue(this.context.x0);",
+        f"            console.log(`[-] {safe_name} => ${{cls.name}}@${{tptr.toString().slice(2)}} =`, JSON.stringify(val));",
+        "        } catch (e) {}",
+        "    }",
+        "});",
+    ])
+
+
 def main(argv=None):
     default_dir = os.path.dirname(os.path.realpath(__file__))
     parser = argparse.ArgumentParser(description="Query Blutter xref_strings.json and xref_calls.json")
@@ -87,8 +113,10 @@ def main(argv=None):
     group.add_argument("--str", dest="string_query", help="Search string references (substring, case-insensitive)")
     group.add_argument("--func", dest="func_query", help="Show callers and callees for matching functions")
     group.add_argument("--callers", dest="callers_query", help="Trace caller chain upward for matching functions")
+    group.add_argument("--frida", dest="frida_query", help="Generate ready-to-paste Frida hook snippets for matching functions")
     parser.add_argument("--exact", action="store_true", help="Require exact match")
     parser.add_argument("--depth", type=int, default=3, help="Max recursion depth for --callers (default: 3)")
+    parser.add_argument("--args", type=int, default=3, help="Number of Dart args to inspect for --frida (default: 3)")
     parser.add_argument("--limit", type=int, default=20, help="Max matching entries to display (default: 20)")
     args = parser.parse_args(argv)
 
@@ -104,10 +132,17 @@ def main(argv=None):
         return 0
 
     calls = load_json(os.path.join(args.out_dir, "xref_calls.json"))
-    query = args.func_query if args.func_query is not None else args.callers_query
+    query = args.func_query if args.func_query is not None else (args.callers_query if args.callers_query is not None else args.frida_query)
     matches = query_functions(calls, query, args.exact)[:args.limit]
     if not matches:
         print("No matching functions.")
+        return 0
+
+    if args.frida_query is not None:
+        for i, (addr, node) in enumerate(matches):
+            if i > 0:
+                print()
+            print(format_frida_hook(addr, node.get("name", addr), node.get("file", ""), args.args))
         return 0
 
     if args.func_query is not None:

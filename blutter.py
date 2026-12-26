@@ -151,6 +151,9 @@ def cmake_blutter(input: BlutterInput):
     subprocess.run([CMAKE_CMD, '-GNinja', '-B', builddir, f'-DDARTLIB={input.dart_info.lib_name}', f'-DNAME_SUFFIX={input.name_suffix}', '-DCMAKE_BUILD_TYPE=Release', '--log-level=NOTICE'] + macros, cwd=blutter_dir, check=True, env=my_env)
 
     # build and install blutter
+    if os.name == 'nt' and input.rebuild_blutter:
+        # Localized MSVC /showIncludes prefixes can make Ninja miss header edits.
+        subprocess.run([NINJA_CMD, '-t', 'clean'], cwd=builddir, check=True)
     subprocess.run([NINJA_CMD], cwd=builddir, check=True)
     subprocess.run([CMAKE_CMD, '--install', '.'], cwd=builddir, check=True)
 

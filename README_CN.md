@@ -15,7 +15,7 @@ https://github.com/worawit/blutter
 - IL 表达式折叠：自动还原 `Map._fromLiteral`（含空 Map 与跨分支部分折叠）、`List` 字面量（`AllocateGrowableArray`）、字符串插值（`_interpolate` / `_interpolateSingle`）、`async`/`await`/`yield` 挂起阶段与流程摘要，以及带位置、命名、泛型参数的函数调用
 - 函数签名回填：根据参数分析结果自动补全函数头参数（含命名参数 `{...}`）和返回类型，替代原本的 `/* No info */`
 - 匿名闭包追踪：在 `AllocateClosure` 处标注闭包入口地址与捕获的 `Context` 槽位，并在闭包体内回标 `/* ctx.<name> */`
-- IDA 脚本增强：兼容 IDA 7/8/9，拆分为高速导入函数名、闭包 Xref 与折叠注释的 `addNames.py`，以及可选结构体脚本 `applyStructs.py`
+- IDA 脚本增强：兼容 IDA 7/8/9，包含高速 `addNames.py`（函数边界修复、函数名、函数头注释、Object Pool 注释、`.dart_pp_str` `Shift+F12` 字符串与交叉引用、闭包 Xref 与折叠注释）、交互式检索窗口 `blutter_search.py`，以及可选结构体脚本 `applyStructs.py`
 - 反向索引与查询：导出字符串引用（`xref_strings.json`）与函数调用图（`xref_calls.json`），并在输出目录附带查询脚本 `xref_query.py`
 
 ## 环境要求
@@ -64,6 +64,7 @@ cd out_dir
 python xref_query.py --str "service/finds/playlist"
 python xref_query.py --func delPlaylist
 python xref_query.py --callers delPlaylist --depth 3
+python xref_query.py --frida delPlaylist
 ```
 
 ## 输出
@@ -74,7 +75,8 @@ python xref_query.py --callers delPlaylist --depth 3
 | `pp.txt` | Object Pool 列表 |
 | `objs.txt` | Object Pool 嵌套对象转储 |
 | `blutter_frida.js` | Frida 脚本模板 |
-| `ida_script/addNames.py` | 函数名、匿名闭包 Xref 和折叠注释 |
+| `ida_script/addNames.py` | 函数边界/名称、函数头注释、`PP` 注释、`Shift+F12` 字符串、闭包 Xref 和折叠注释 |
+| `ida_script/blutter_search.py` | IDA 内交互式检索 `xref_strings.json` / `xref_calls.json` 并双击跳转 |
 | `ida_script/applyStructs.py` | 可选的 `DartThread` / `DartObjectPool` 结构体（IDA 7/8/9） |
 | `xref_strings.json` | 字符串 -> 引用函数 |
 | `xref_calls.json` | 函数 -> `callers` / `callees`（含 `call` 和 `closure` 边） |

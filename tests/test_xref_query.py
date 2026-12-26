@@ -82,6 +82,14 @@ class XrefQueryTests(unittest.TestCase):
         rc = xref_query.main([self.out_dir, "--str", "playlist"])
         self.assertEqual(rc, 0)
 
+    def test_frida_hook_generation(self):
+        snippet = xref_query.format_frida_hook("0x100", "Crypto::encvMobile", "asm/crypto.dart", arg_count=2)
+        self.assertIn("Interceptor.attach(libapp.add(0x100)", snippet)
+        self.assertIn("Crypto::encvMobile @ 0x100 (asm/crypto.dart)", snippet)
+        self.assertIn("for (let i = 0; i < 2; i++)", snippet)
+        rc = xref_query.main([self.out_dir, "--frida", "encvMobile"])
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
