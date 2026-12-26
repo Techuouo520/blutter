@@ -138,9 +138,13 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 #ifndef NO_CODE_ANALYSIS
 	auto escapePySingleQuoted = [](const std::string& s) {
 		constexpr size_t kMaxCmtLen = 512;
+		size_t limit = std::min(s.size(), kMaxCmtLen);
+		if (limit < s.size()) {
+			while (limit > 0 && (static_cast<unsigned char>(s[limit]) & 0xC0) == 0x80)
+				--limit;
+		}
 		std::string out;
-		out.reserve(std::min(s.size(), kMaxCmtLen) + 16);
-		const size_t limit = std::min(s.size(), kMaxCmtLen);
+		out.reserve(limit + 16);
 		for (size_t i = 0; i < limit; ++i) {
 			const unsigned char ch = static_cast<unsigned char>(s[i]);
 			switch (ch) {

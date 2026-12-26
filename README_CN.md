@@ -12,7 +12,7 @@ https://github.com/worawit/blutter
 ## 特性
 
 - 支持 Dart 3.13 / 3.14 单快照格式，同时兼容旧版双快照格式
-- IL 表达式折叠：自动还原 `Map._fromLiteral`（含空 Map 与跨分支部分折叠）、字符串插值（`_interpolate` / `_interpolateSingle`）以及带位置、命名、泛型参数的函数调用
+- IL 表达式折叠：自动还原 `Map._fromLiteral`（含空 Map 与跨分支部分折叠）、`List` 字面量（`AllocateGrowableArray`）、字符串插值（`_interpolate` / `_interpolateSingle`）以及带位置、命名、泛型参数的函数调用
 - 函数签名回填：根据参数分析结果自动补全函数头参数（含命名参数 `{...}`）和返回类型，替代原本的 `/* No info */`
 - 匿名闭包追踪：在 `AllocateClosure` 处标注闭包入口地址与捕获的 `Context` 槽位，并在闭包体内回标 `/* ctx.<name> */`
 - IDA 脚本增强：兼容 IDA 7/8/9，拆分为高速导入函数名、闭包 Xref 与折叠注释的 `addNames.py`，以及可选结构体脚本 `applyStructs.py`

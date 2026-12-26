@@ -2002,12 +2002,17 @@ std::unique_ptr<SetupParametersInstr> FunctionAnalyzer::processPrologueParameter
 		++insn;
 	}
 
-#ifndef BLUTTER_DART_SINGLE_SNAPSHOT
 	// PrologueBuilder::BuildClosureContextHandling()
-	// closure context handling
-	// TODO: Dart 3.13 replaced Closure's fixed context_offset with a variable-length
-	// elements[] region, so this fixed-offset analysis no longer applies. Disabled for now.
-	if (dartFn->IsClosure() && insn.id() == ARM64_INS_LDUR && insn.ops(1).mem.disp == AOT_Closure_context_offset - dart::kHeapObjectTag) {
+	auto isClosureContextDisp = [](int64_t disp) -> bool {
+#ifdef BLUTTER_DART_SINGLE_SNAPSHOT
+		const int64_t start = static_cast<int64_t>(AOT_Closure_elements_start_offset) - dart::kHeapObjectTag;
+		const int64_t step = static_cast<int64_t>(AOT_Closure_element_size);
+		return disp >= start && disp <= start + 3 * step && ((disp - start) % step == 0);
+#else
+		return disp == static_cast<int64_t>(AOT_Closure_context_offset) - dart::kHeapObjectTag;
+#endif
+	};
+	if (dartFn->IsClosure() && insn.id() == ARM64_INS_LDUR && isClosureContextDisp(insn.ops(1).mem.disp)) {
 		const auto arg1Reg = [&] {
 			if (fnInfo->params.numFixedParam > 0) {
 				return fnInfo->params[0].valReg;
@@ -2019,8 +2024,7 @@ std::unique_ptr<SetupParametersInstr> FunctionAnalyzer::processPrologueParameter
 			}
 			}();
 
-			if (arg1Reg.IsSet()) {
-				INSN_ASSERT(A64::Register{ insn.ops(1).mem.base } == arg1Reg);
+			if (arg1Reg.IsSet() && A64::Register{ insn.ops(1).mem.base } == arg1Reg) {
 				const auto contextReg = ToCapstoneReg(insn.ops(0).reg);
 				++insn;
 
@@ -2036,8 +2040,6 @@ std::unique_ptr<SetupParametersInstr> FunctionAnalyzer::processPrologueParameter
 				}
 			}
 	}
-
-#endif
 
 	// TypeArgument from Arguments Descriptor might be used
 	if (argsDescReg != ARM64_REG_INVALID)
@@ -3712,8 +3714,20 @@ void FunctionAnalyzer::foldLiteralPatterns()
 		static_cast<int64_t>(dart::kCompressedWordSize),
 		static_cast<int64_t>(dart::kSmiTagSize),
 		static_cast<int64_t>(dart::Context::variable_offset(0) - dart::kHeapObjectTag),
+		static_cast<int64_t>(dart::GrowableObjectArray::data_offset() - dart::kHeapObjectTag),
+		static_cast<int64_t>(dart::GrowableObjectArray::length_offset() - dart::kHeapObjectTag),
+#ifdef BLUTTER_DART_SINGLE_SNAPSHOT
+		static_cast<int64_t>(AOT_Closure_elements_start_offset) - dart::kHeapObjectTag,
+		static_cast<int64_t>(AOT_Closure_elements_start_offset + 3 * AOT_Closure_element_size) - dart::kHeapObjectTag,
+		static_cast<int64_t>(AOT_Closure_element_size),
+#else
+		static_cast<int64_t>(AOT_Closure_context_offset) - dart::kHeapObjectTag,
+		static_cast<int64_t>(AOT_Closure_context_offset) - dart::kHeapObjectTag,
+		static_cast<int64_t>(dart::kCompressedWordSize),
+#endif
 	};
 	LiteralFoldEngine engine(cfg);
+	engine.SetClosureFunction(dartFn->IsClosure());
 	for (const auto& param : fnInfo->params.params) {
 		engine.SetParamName(param.valReg.IsSet() ? static_cast<int>(param.valReg) : -1, param.localOffset, param.name);
 	}
@@ -3860,13 +3874,16 @@ void FunctionAnalyzer::foldLiteralPatterns()
 		}
 		case ILInstr::StoreArrayElement: {
 			auto* il = static_cast<StoreArrayElementInstr*>(ilPtr.get());
-			if (il->idx.kind == VarStorage::SmallImm)
-				engine.OnStoreArrayElement(static_cast<int>(il->arrReg), il->idx.offset, static_cast<int>(il->valReg), regNameSafe(il->valReg), ilIdx);
+			if (il->idx.kind == VarStorage::SmallImm) {
+				if (auto cmt = engine.OnStoreArrayElement(static_cast<int>(il->arrReg), il->idx.offset, static_cast<int>(il->valReg), regNameSafe(il->valReg), ilIdx); cmt.has_value() && il->comment.empty())
+					il->comment = std::move(*cmt);
+			}
 			break;
 		}
 		case ILInstr::StoreField: {
 			auto* il = static_cast<StoreFieldInstr*>(ilPtr.get());
-			engine.OnStoreField(static_cast<int>(il->objReg), il->offset, static_cast<int>(il->valReg), regNameSafe(il->valReg), ilIdx);
+			if (auto cmt = engine.OnStoreField(static_cast<int>(il->objReg), il->offset, static_cast<int>(il->valReg), regNameSafe(il->valReg), ilIdx); cmt.has_value() && il->comment.empty())
+				il->comment = std::move(*cmt);
 			break;
 		}
 		case ILInstr::WriteBarrier:

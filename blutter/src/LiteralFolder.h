@@ -12,6 +12,11 @@ struct LiteralFoldConfig {
 	int64_t elementSize;
 	int64_t smiTagSize;
 	int64_t contextVar0Offset;
+	int64_t growableDataOffset = -1;
+	int64_t growableLengthOffset = -1;
+	int64_t closureContextOffsetMin = -1;
+	int64_t closureContextOffsetMax = -1;
+	int64_t closureElementSize = 0;
 };
 
 struct CallArgsDesc {
@@ -102,6 +107,7 @@ public:
 	static constexpr int kRegR0 = 0;
 	static constexpr int kRegR1 = 1;
 	static constexpr int kRegR2 = 2;
+	static constexpr int kRegR3 = 3;
 	static constexpr int kRegR4 = 4;
 	static constexpr int kRegLR = 30;
 
@@ -125,14 +131,21 @@ public:
 		}
 	}
 
+	void SetClosureFunction(bool isClosure) {
+		isClosureFn = isClosure;
+	}
+
 	void SetClosureContextRoot(int ctxReg, int64_t ctxFpOffset) {
-		if (ctxFpOffset != 0)
+		if (ctxFpOffset != 0) {
 			closureCtxFpOffset = ctxFpOffset;
+			hasSeenClosureCtx = true;
+		}
 		if (ctxReg >= 0) {
 			TrackedVal val;
 			val.expr = "ctx";
 			val.isClosureCtx = true;
 			regs[ctxReg] = std::move(val);
+			hasSeenClosureCtx = true;
 		}
 	}
 
@@ -191,8 +204,10 @@ public:
 			return;
 		TrackedVal val = lookupReg(srcReg, srcRegName);
 		val.arrayId = -1;
+		val.growableId = -1;
 		val.contextId = -1;
 		val.isClosureCtx = false;
+		val.isClosureSelfCandidate = false;
 		val.isDoubleBox = false;
 		regs[dstReg] = std::move(val);
 	}
@@ -202,8 +217,10 @@ public:
 			return;
 		TrackedVal val = lookupReg(srcReg, srcRegName);
 		val.arrayId = -1;
+		val.growableId = -1;
 		val.contextId = -1;
 		val.isClosureCtx = false;
+		val.isClosureSelfCandidate = false;
 		val.isDoubleBox = false;
 		val.isStringLiteral = false;
 		val.rawString.clear();
@@ -221,9 +238,21 @@ public:
 	}
 
 	void OnLoadField(int dstReg, int objReg, const char* objRegName, uint32_t offset, size_t ilIndex = 0) {
-		if (auto objIt = regs.find(objReg); objIt != regs.end() && objIt->second.isClosureCtx) {
-			if (static_cast<int64_t>(offset) >= config.contextVar0Offset)
-				closureCtxAccesses.push_back(ClosureContextAccess{ ilIndex, offset });
+		if (auto objIt = regs.find(objReg); objIt != regs.end()) {
+			if (objIt->second.isClosureSelfCandidate && !hasSeenClosureCtx && isClosureContextOffset(offset)) {
+				hasSeenClosureCtx = true;
+				if (dstReg >= 0) {
+					TrackedVal val;
+					val.expr = "ctx";
+					val.isClosureCtx = true;
+					regs[dstReg] = std::move(val);
+				}
+				return;
+			}
+			if (objIt->second.isClosureCtx) {
+				if (static_cast<int64_t>(offset) >= config.contextVar0Offset)
+					closureCtxAccesses.push_back(ClosureContextAccess{ ilIndex, offset });
+			}
 		}
 		if (dstReg < 0)
 			return;
@@ -264,17 +293,21 @@ public:
 		regs[dstReg] = std::move(val);
 	}
 
-	void OnStoreArrayElement(int arrReg, int64_t idx, int valReg, const char* valRegName, size_t ilIndex = 0) {
+	std::optional<std::string> OnStoreArrayElement(int arrReg, int64_t idx, int valReg, const char* valRegName, size_t ilIndex = 0) {
 		if (idx < 0 || idx >= kMaxFoldElements)
-			return;
+			return std::nullopt;
 		auto it = regs.find(arrReg);
 		if (it == regs.end())
-			return;
+			return std::nullopt;
+		if (it->second.growableId >= 0) {
+			const int64_t off = config.arrayDataOffset + idx * config.elementSize;
+			return handleGrowableStore(it->second.growableId, off, valReg);
+		}
 		if (it->second.arrayId >= 0) {
 			const int arrId = it->second.arrayId;
 			if (arrId < static_cast<int>(arrays.size()))
 				arrays[arrId].elements[idx] = lookupReg(valReg, valRegName);
-			return;
+			return std::nullopt;
 		}
 		if (it->second.contextId >= 0) {
 			const int ctxId = it->second.contextId;
@@ -282,18 +315,21 @@ public:
 				const uint32_t off = static_cast<uint32_t>(config.contextVar0Offset + idx * config.elementSize);
 				contexts[ctxId].slots[off] = lookupReg(valReg, valRegName).expr;
 			}
-			return;
+			return std::nullopt;
 		}
 		if (it->second.isClosureCtx) {
 			const uint32_t off = static_cast<uint32_t>(config.contextVar0Offset + idx * config.elementSize);
 			closureCtxAccesses.push_back(ClosureContextAccess{ ilIndex, off });
 		}
+		return std::nullopt;
 	}
 
-	void OnStoreField(int objReg, uint32_t offset, int valReg, const char* valRegName, size_t ilIndex = 0) {
+	std::optional<std::string> OnStoreField(int objReg, uint32_t offset, int valReg, const char* valRegName, size_t ilIndex = 0) {
 		auto it = regs.find(objReg);
 		if (it == regs.end())
-			return;
+			return std::nullopt;
+		if (it->second.growableId >= 0)
+			return handleGrowableStore(it->second.growableId, static_cast<int64_t>(offset), valReg);
 		if (it->second.arrayId >= 0) {
 			const int64_t off = static_cast<int64_t>(offset);
 			if (off >= config.arrayDataOffset && (off - config.arrayDataOffset) % config.elementSize == 0) {
@@ -304,24 +340,25 @@ public:
 						arrays[arrId].elements[idx] = lookupReg(valReg, valRegName);
 				}
 			}
-			return;
+			return std::nullopt;
 		}
 		if (it->second.contextId >= 0) {
 			const int ctxId = it->second.contextId;
 			if (ctxId < static_cast<int>(contexts.size()) && static_cast<int64_t>(offset) >= config.contextVar0Offset)
 				contexts[ctxId].slots[offset] = lookupReg(valReg, valRegName).expr;
-			return;
+			return std::nullopt;
 		}
 		if (it->second.isClosureCtx) {
 			if (static_cast<int64_t>(offset) >= config.contextVar0Offset)
 				closureCtxAccesses.push_back(ClosureContextAccess{ ilIndex, offset });
-			return;
+			return std::nullopt;
 		}
 		if (it->second.isDoubleBox && offset == 7) {
 			TrackedVal v = lookupReg(valReg, valRegName);
 			it->second.expr = std::move(v.expr);
 			it->second.isDoubleBox = false;
 		}
+		return std::nullopt;
 	}
 
 	void OnWriteBarrier() {
@@ -337,6 +374,10 @@ public:
 			fpArraySlots[fpOffset] = val.arrayId;
 		else
 			fpArraySlots.erase(fpOffset);
+		if (val.growableId >= 0)
+			fpGrowableSlots[fpOffset] = val.growableId;
+		else
+			fpGrowableSlots.erase(fpOffset);
 		if (closureCtxFpOffset.has_value() && *closureCtxFpOffset == fpOffset && !val.isClosureCtx)
 			closureCtxFpOffset = std::nullopt;
 		fpSlots[fpOffset] = std::move(val);
@@ -354,7 +395,7 @@ public:
 		}
 		auto it = fpSlots.find(fpOffset);
 		if (it != fpSlots.end()) {
-			regs[dstReg] = it->second;
+			regs[dstReg] = resolveVal(it->second);
 			return;
 		}
 		if (auto ctxIt = fpContextSlots.find(fpOffset); ctxIt != fpContextSlots.end()) {
@@ -362,6 +403,13 @@ public:
 			val.expr = "ctx";
 			val.contextId = ctxIt->second;
 			regs[dstReg] = std::move(val);
+			return;
+		}
+		if (auto gIt = fpGrowableSlots.find(fpOffset); gIt != fpGrowableSlots.end()) {
+			TrackedVal val;
+			val.expr = "[]";
+			val.growableId = gIt->second;
+			regs[dstReg] = resolveVal(std::move(val));
 			return;
 		}
 		if (auto arrIt = fpArraySlots.find(fpOffset); arrIt != fpArraySlots.end()) {
@@ -379,6 +427,8 @@ public:
 		}
 		TrackedVal val;
 		val.expr = formatFpSlot(fpOffset);
+		if (isClosureFn && !hasSeenClosureCtx && !hasSeenCall && fpOffset >= 0x10)
+			val.isClosureSelfCandidate = true;
 		regs[dstReg] = std::move(val);
 	}
 
@@ -406,6 +456,18 @@ public:
 	}
 
 	std::optional<FoldResult> OnCall(const std::string& fnName, const std::string& fullName) {
+		hasSeenCall = true;
+		if (isAllocateGrowableArray(fnName, fullName)) {
+			const int growableId = static_cast<int>(growables.size());
+			growables.push_back(TrackedGrowable{});
+			clobberCallerSaved();
+			TrackedVal listVal;
+			listVal.expr = "[]";
+			listVal.growableId = growableId;
+			regs[kRegR0] = std::move(listVal);
+			return std::nullopt;
+		}
+
 		if (isAllocateArray(fnName, fullName)) {
 			int64_t expectedLen = -1;
 			auto r2It = regs.find(kRegR2);
@@ -481,8 +543,10 @@ public:
 					fallbackExpr = r1It->second.expr;
 			}
 			int ctxId = -1;
-			if (auto r2It = regs.find(kRegR2); r2It != regs.end())
+			if (auto r2It = regs.find(kRegR2); r2It != regs.end() && r2It->second.contextId >= 0)
 				ctxId = r2It->second.contextId;
+			else if (auto r3It = regs.find(kRegR3); r3It != regs.end() && r3It->second.contextId >= 0)
+				ctxId = r3It->second.contextId;
 
 			std::optional<std::string> summary;
 			if (closureAddr != 0) {
@@ -545,8 +609,10 @@ private:
 		std::optional<CallArgsDesc> argsDesc;
 		uint64_t closureAddr = 0;
 		int arrayId = -1;
+		int growableId = -1;
 		int contextId = -1;
 		bool isClosureCtx = false;
+		bool isClosureSelfCandidate = false;
 		bool isDoubleBox = false;
 	};
 
@@ -555,14 +621,103 @@ private:
 		std::unordered_map<int64_t, TrackedVal> elements;
 	};
 
+	struct TrackedGrowable {
+		int backingArrayId = -1;
+		int64_t length = -1;
+		bool emittedComment = false;
+	};
+
 	struct TrackedContext {
 		std::map<uint32_t, std::string> slots;
 	};
 
+	bool isClosureContextOffset(uint32_t offset) const {
+		const int64_t off = static_cast<int64_t>(offset);
+		if (config.closureContextOffsetMin < 0 || config.closureContextOffsetMax < config.closureContextOffsetMin)
+			return false;
+		if (off < config.closureContextOffsetMin || off > config.closureContextOffsetMax)
+			return false;
+		if (config.closureElementSize > 0)
+			return (off - config.closureContextOffsetMin) % config.closureElementSize == 0;
+		return off == config.closureContextOffsetMin;
+	}
+
+	std::optional<std::string> formatGrowable(int growableId) const {
+		if (growableId < 0 || growableId >= static_cast<int>(growables.size()))
+			return std::nullopt;
+		const auto& g = growables[growableId];
+		if (g.length == 0)
+			return std::string("[]");
+		if (g.backingArrayId < 0 || g.backingArrayId >= static_cast<int>(arrays.size()))
+			return std::nullopt;
+		const auto& arr = arrays[g.backingArrayId];
+		int64_t count = (g.length >= 0) ? g.length : arr.expectedLen;
+		if (count < 0) {
+			if (arr.elements.empty())
+				return std::nullopt;
+			int64_t maxIdx = -1;
+			for (const auto& kv : arr.elements) {
+				if (kv.first > maxIdx)
+					maxIdx = kv.first;
+			}
+			count = maxIdx + 1;
+		}
+		if (count == 0)
+			return std::string("[]");
+		if (count < 0 || count > kMaxFoldElements || arr.elements.empty())
+			return std::nullopt;
+		std::string out = "[";
+		for (int64_t i = 0; i < count; ++i) {
+			if (i > 0)
+				out += ", ";
+			auto elIt = arr.elements.find(i);
+			out += (elIt != arr.elements.end()) ? elIt->second.expr : "<?>";
+		}
+		out += "]";
+		return out;
+	}
+
+	std::optional<std::string> handleGrowableStore(int growableId, int64_t offset, int valReg) {
+		if (growableId < 0 || growableId >= static_cast<int>(growables.size()))
+			return std::nullopt;
+		auto& g = growables[growableId];
+		auto valIt = regs.find(valReg);
+		if (config.growableDataOffset >= 0 && offset == config.growableDataOffset) {
+			if (valIt != regs.end() && valIt->second.arrayId >= 0)
+				g.backingArrayId = valIt->second.arrayId;
+		}
+		else if (config.growableLengthOffset >= 0 && offset == config.growableLengthOffset) {
+			if (valIt != regs.end() && valIt->second.intVal.has_value()) {
+				const int64_t raw = *valIt->second.intVal;
+				const int64_t smiMask = (1LL << config.smiTagSize) - 1;
+				if (raw >= 0 && (raw & smiMask) == 0)
+					g.length = raw >> config.smiTagSize;
+			}
+		}
+		else {
+			return std::nullopt;
+		}
+		if (g.length >= 0 && (g.length == 0 || g.backingArrayId >= 0) && !g.emittedComment) {
+			if (auto listExpr = formatGrowable(growableId); listExpr.has_value()) {
+				g.emittedComment = true;
+				return "list = " + *listExpr;
+			}
+		}
+		return std::nullopt;
+	}
+
+	TrackedVal resolveVal(TrackedVal val) const {
+		if (val.growableId >= 0) {
+			if (auto listExpr = formatGrowable(val.growableId); listExpr.has_value())
+				val.expr = std::move(*listExpr);
+		}
+		return val;
+	}
+
 	TrackedVal lookupReg(int reg, const char* regName) const {
 		auto it = regs.find(reg);
 		if (it != regs.end() && !it->second.expr.empty())
-			return it->second;
+			return resolveVal(it->second);
 		TrackedVal val;
 		val.expr = regName ? regName : "";
 		return val;
@@ -720,7 +875,7 @@ private:
 				const int reg = static_cast<int>(1 + pos);
 				auto it = regs.find(reg);
 				if (it != regs.end() && !it->second.expr.empty()) {
-					argExprs[static_cast<size_t>(pos)] = it->second.expr;
+					argExprs[static_cast<size_t>(pos)] = resolveVal(it->second).expr;
 					hasTrackedArg = true;
 				}
 				else {
@@ -731,7 +886,7 @@ private:
 				const int64_t spOff = (desc.count - 1 - pos) * 8;
 				auto it = spSlots.find(spOff);
 				if (it != spSlots.end() && !it->second.expr.empty()) {
-					argExprs[static_cast<size_t>(pos)] = it->second.expr;
+					argExprs[static_cast<size_t>(pos)] = resolveVal(it->second).expr;
 					hasTrackedArg = true;
 				}
 				else {
@@ -795,6 +950,10 @@ private:
 		return std::format("[fp+{:#x}]", offset);
 	}
 
+	static bool isAllocateGrowableArray(const std::string& fnName, const std::string& fullName) {
+		return fnName == "AllocateGrowableArray" || fullName.find("AllocateGrowableArray") != std::string::npos;
+	}
+
 	static bool isAllocateArray(const std::string& fnName, const std::string& fullName) {
 		return fnName == "AllocateArray" || fullName.find("AllocateArray") != std::string::npos;
 	}
@@ -826,8 +985,13 @@ private:
 	std::unordered_map<int64_t, std::string> fpParamNames;
 	std::unordered_map<int64_t, int> fpContextSlots;
 	std::unordered_map<int64_t, int> fpArraySlots;
+	std::unordered_map<int64_t, int> fpGrowableSlots;
 	std::optional<int64_t> closureCtxFpOffset;
+	bool isClosureFn = false;
+	bool hasSeenClosureCtx = false;
+	bool hasSeenCall = false;
 	std::vector<TrackedArray> arrays;
+	std::vector<TrackedGrowable> growables;
 	std::vector<TrackedContext> contexts;
 	std::vector<ClosureContextCapture> capturedClosures;
 	std::vector<ClosureContextAccess> closureCtxAccesses;

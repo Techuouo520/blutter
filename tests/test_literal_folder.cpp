@@ -279,6 +279,78 @@ static void testRewriteClosureCtxExpr() {
 	expectTrue(got == want, "rewrite_closure_ctx_expr");
 }
 
+static void testClosure314ContextCaptureAndBody() {
+	LiteralFoldConfig cfg{ 0x0f, 4, 1, 0x0f, 0x0f, 0x0b, 0x1f, 0x2b, 4 };
+	LiteralFoldEngine outer(cfg);
+	outer.SetParamName(1, -0x10, "this");
+	outer.OnCall("AllocateContext", "AllocateContextStub");
+	outer.OnMoveReg(2, 0, "r0");
+	outer.OnStackStoreFp(-0x20, 2, "r2");
+	outer.OnStackLoadFp(1, -0x10);
+	outer.OnStoreArrayElement(2, 0, 1, "r1");
+
+	// Dart 3.13/3.14 AllocateClosure1 passes length_and_flags in r2 and context in r3.
+	outer.OnStackLoadFp(3, -0x20);
+	outer.OnLoadValue(1, "Function '<anonymous closure>':.", false, {}, std::nullopt, 0x8e7ae8);
+	outer.OnLoadValue(2, "64", false, {}, 64);
+	auto closureRes = outer.OnCall("AllocateClosure1", "AllocateClosure1Stub");
+	expectEq(closureRes, "closure@0x8e7ae8(ctx: {0xf: this})", false, "allocate_closure1_ctx_r3");
+	expectTrue(outer.CapturedClosures().size() == 1, "captured_closures_314_count");
+
+	// Short closure body without SetupParameters: ldr x0, [fp, #0x10]; ldur w1, [x0, #0x1f]; ldur w0, [x1, #0xf].
+	LiteralFoldEngine inner(cfg);
+	inner.SetClosureFunction(true);
+	inner.OnStackLoadFp(0, 0x10);
+	inner.OnLoadField(1, 0, "r0", 0x1f, 2);
+	inner.OnLoadArrayElement(0, 1, "r1", "0", 0, 5);
+	expectTrue(inner.ClosureCtxAccesses().size() == 1, "inner_314_ctx_access_count");
+	expectTrue(inner.ClosureCtxAccesses()[0].ilIndex == 5 && inner.ClosureCtxAccesses()[0].offset == 0x0f, "inner_314_ctx_access_slot");
+}
+
+static void testGrowableListFoldAndMapPropagation() {
+	LiteralFoldConfig cfg{ 0x0f, 4, 1, 0x0f, 0x0f, 0x0b, 0x1f, 0x2b, 4 };
+	LiteralFoldEngine eng(cfg);
+	// Build backing array [101, 202]
+	eng.OnLoadValue(2, "4", false, {}, 4);
+	eng.OnCall("AllocateArray", "AllocateArrayStub");
+	eng.OnStackStoreFp(-0x18, 0, "r0");
+	eng.OnLoadValue(16, "101", false, {}, 101);
+	eng.OnStoreArrayElement(0, 0, 16, "r16");
+	eng.OnLoadValue(16, "202", false, {}, 202);
+	eng.OnStoreField(0, 0x13, 16, "r16");
+
+	// AllocateGrowableArray -> spill BEFORE data/length stores -> attach backing array & Smi length
+	eng.OnCall("AllocateGrowableArray", "AllocateGrowableArrayStub");
+	eng.OnMoveReg(1, 0, "r0");
+	eng.OnStackStoreFp(-0x20, 1, "r1");
+	eng.OnStackLoadFp(0, -0x18);
+	auto cmt1 = eng.OnStoreArrayElement(1, 0, 0, "r0");
+	expectTrue(!cmt1.has_value(), "growable_data_before_length_no_comment");
+	eng.OnLoadValue(2, "4", false, {}, 4); // Smi 2
+	auto cmt2 = eng.OnStoreField(1, 0x0b, 2, "r2");
+	expectTrue(cmt2.has_value() && *cmt2 == "list = [101, 202]", "growable_length_emits_list_comment");
+
+	// Reload spilled growable list and store into Map._fromLiteral -> {"ids": [101, 202]}
+	eng.OnLoadValue(2, "4", false, {}, 4);
+	eng.OnCall("AllocateArray", "AllocateArrayStub");
+	eng.OnLoadValue(16, "\"ids\"", true, "ids");
+	eng.OnStoreArrayElement(0, 0, 16, "r16");
+	eng.OnStackLoadFp(3, -0x20);
+	eng.OnStoreField(0, 0x13, 3, "r3");
+	eng.OnStackStoreSp(0, 0, "r0");
+	auto mapRes = eng.OnCall("Map._fromLiteral", "[dart:core] Map::Map._fromLiteral");
+	expectEq(mapRes, "{\"ids\": [101, 202]}", false, "growable_list_in_map");
+
+	// Empty growable list via empty_array + length 0
+	eng.OnCall("AllocateGrowableArray", "AllocateGrowableArrayStub");
+	eng.OnMoveReg(1, 0, "r0");
+	eng.OnLoadEmptyArray(0);
+	eng.OnStoreArrayElement(1, 0, 0, "r0");
+	eng.OnLoadValue(2, "0", false, {}, 0);
+	auto emptyCmt = eng.OnStoreField(1, 0x0b, 2, "r2");
+	expectTrue(emptyCmt.has_value() && *emptyCmt == "list = []", "growable_empty_list_comment");
+}
+
 int main() {
 	testMapCompressedWithBoxAndBarrier();
 	testMapUncompressedOffsets();
@@ -292,5 +364,7 @@ int main() {
 	testInterpolateAcrossBranchAndMissingSlot();
 	testGenericCallArgsDesc();
 	testRewriteClosureCtxExpr();
+	testClosure314ContextCaptureAndBody();
+	testGrowableListFoldAndMapPropagation();
 	return 0;
 }

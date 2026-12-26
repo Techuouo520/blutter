@@ -12,7 +12,7 @@ Maintained by [Techuouo520](https://github.com/Techuouo520).
 ## Features
 
 - Supports Dart 3.13 / 3.14 single-snapshot binaries alongside legacy dual-snapshot binaries
-- IL expression folding for `Map._fromLiteral` (including empty `{}` and cross-branch partial maps), string interpolation (`_interpolate` / `_interpolateSingle`), and calls with positional, named, and generic arguments
+- IL expression folding for `Map._fromLiteral` (including empty `{}` and cross-branch partial maps), `List` literals (`AllocateGrowableArray`), string interpolation (`_interpolate` / `_interpolateSingle`), and calls with positional, named, and generic arguments
 - Function signature inference that backfills parameter lists (including `{named}` params) and return types in function headers instead of `/* No info */`
 - Anonymous closure tracking at `AllocateClosure` with entry addresses, captured `Context` slots, and `/* ctx.<name> */` annotations inside closure bodies
 - Enhanced IDA 7/8/9 scripts split into fast `addNames.py` (names, closure Xrefs, folded comments) and optional `applyStructs.py`
