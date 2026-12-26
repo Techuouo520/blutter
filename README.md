@@ -1,98 +1,115 @@
+English | [中文](README_CN.md)
+
 # B(l)utter
-Flutter Mobile Application Reverse Engineering Tool by Compiling Dart AOT Runtime
 
-Currently the application supports only Android libapp.so (arm64 only).
-Also the application is currently work only against recent Dart versions.
+Flutter Android ARM64 (`libapp.so`) reverse engineering tool based on compiling the matching Dart AOT runtime.
 
-For high priority missing features, see [TODO](#todo)
+Based on worawit/blutter:  
+https://github.com/worawit/blutter
 
+Maintained by [Techuouo520](https://github.com/Techuouo520).
 
-## Environment Setup
-This application uses C++20 Formatting library. It requires very recent C++ compiler such as g++>=13, Clang>=16.
+## Changes in This Fork
 
-I recommend using Linux OS (only tested on Deiban sid/trixie) because it is easy to setup.
+- Dart 3.13+ single-snapshot support (`_kDartSnapshotData` / `_kDartSnapshotText`), plus Windows MSVC build fixes (`/utf-8`, conditional `/Zc:preprocessor`, ICU 73)
+- IL folding for `Map._fromLiteral`, `_StringBase._interpolate` (including cross-branch partial folding), `_interpolateSingle`, and `ArgumentsDescriptor` call arguments (positional, named, generic)
+- Anonymous closure summary at `AllocateClosure` with entry address and captured `Context` slots, plus `/* ctx.<name> */` annotations inside closure bodies
+- IDA scripts split into `addNames.py` (function names, closure Xrefs, folded comments, auto-analysis paused during batch edits) and optional `applyStructs.py` (supports IDA 7/8/9 via `ida_typeinf`)
+- Reverse xref export (`xref_strings.json`, `xref_calls.json`) with standalone `xref_query.py` copied into the output directory
+- Snapshot hash mismatch warning, derived `Array::data_offset()` for compressed pointers, nested output directory creation, null `GetFunction()` guards, and regression tests
 
-### Debian Unstable (gcc 13)
-**_NOTE:_**
-Use ONLY Debian/Ubuntu version that provides gcc>=13 from its own main repository.
-Using ported gcc to old Debian/Ubuntu version does not work.
+## Requirements
 
-- Install build tools and depenencies
-```
-apt install python3-pyelftools python3-requests git cmake ninja-build \
-    build-essential pkg-config libicu-dev libcapstone-dev
-```
+C++20 compiler (`MSVC` Visual Studio 2022/2026, `g++ >= 13`, or `clang >= 16`) and Python 3 (`pyelftools`, `requests`).
 
 ### Windows
-- Install git and python 3
-- Install latest Visual Studio with "Desktop development with C++" and "C++ CMake tools"
-- Install required libraries (libcapstone and libicu4c)
-```
+
+```powershell
 python scripts\init_env_win.py
 ```
-- Start "x64 Native Tools Command Prompt"
 
-### macOS Sequoia
-- Install XCode
-- Install required tools
+Run from **x64 Native Tools Command Prompt**.
+
+### Linux (Debian sid / trixie)
+
+```bash
+apt install python3-pyelftools python3-requests git cmake ninja-build build-essential pkg-config libicu-dev libcapstone-dev
 ```
+
+### macOS
+
+```bash
 brew install cmake ninja pkg-config icu4c capstone
 pip3 install pyelftools requests
 ```
 
-### macOS Ventura and Sonoma (clang 16)
-- Install XCode
-- Install clang 16 and required tools
-```
-brew install llvm@16 cmake ninja pkg-config icu4c capstone
-pip3 install pyelftools requests
-```
-
 ## Usage
-Extract "lib" directory from apk file
-```
-python3 blutter.py path/to/app/lib/arm64-v8a out_dir
-```
-The blutter.py will automatically detect the Dart version from the flutter engine and call executable of blutter to get the information from libapp.so.
 
-If the blutter executable for required Dart version does not exists, the script will automatically checkout Dart source code and compiling it.
-
-## Update
-You can use ```git pull``` to update and run blutter.py with ```--rebuild``` option to force rebuild the executable
-```
-python3 blutter.py path/to/app/lib/arm64-v8a out_dir --rebuild
+```bash
+python blutter.py path/to/app/lib/arm64-v8a out_dir
 ```
 
-## Output files
-- **asm/\*** libapp assemblies with symbols
-- **blutter_frida.js** the frida script template for the target application
-- **objs.txt** complete (nested) dump of Object from Object Pool
-- **pp.txt** all Dart objects in Object Pool
+Options:
 
+| Option | Description |
+|---|---|
+| `--rebuild` | Force rebuild of the Blutter binary |
+| `--vs-sln` | Generate a Visual Studio solution (`SEMIDBG`) |
+| `--no-analysis` | Skip ARM64 code analysis |
 
-## Directories
-- **bin** contains blutter executables for each Dart version in "blutter_dartvm\<ver\>\_\<os\>\_\<arch\>" format
-- **blutter** contains source code. need building against Dart VM library
-- **build** contains building projects which can be deleted after finishing the build process
-- **dartsdk** contains checkout of Dart Runtime which can be deleted after finishing the build process
-- **external** contains 3rd party libraries for Windows only
-- **packages** contains the static libraries of Dart Runtime
-- **scripts** contains python scripts for getting/building Dart
+Querying xrefs inside `out_dir`:
 
-
-## Generating Visual Studio Solution for Development
-I use Visual Studio to delevlop Blutter on Windows. ```--vs-sln``` options can be used to generate a Visual Studio solution.
-```
-python blutter.py path\to\lib\arm64-v8a build\vs --vs-sln
+```bash
+cd out_dir
+python xref_query.py --str "service/finds/playlist"
+python xref_query.py --func delPlaylist
+python xref_query.py --callers delPlaylist --depth 3
 ```
 
-## TODO
-- More code analysis
-  - Function arguments and return type
-  - Some psuedo code for code pattern
-- Generate better Frida script
-  - More internal classes
-  - Object modification
-- Obfuscated app (still missing many functions)
-- Reading iOS binary
-- Input as apk or ipa
+## Output
+
+| Path | Description |
+|---|---|
+| `asm/` | Disassembled Dart functions with symbols and folded IL |
+| `pp.txt` | Object Pool dump |
+| `objs.txt` | Nested Object Pool dump |
+| `blutter_frida.js` | Frida script template |
+| `ida_script/addNames.py` | Function names, closure Xrefs, and folded comments |
+| `ida_script/applyStructs.py` | Optional `DartThread` / `DartObjectPool` structs (IDA 7/8/9) |
+| `xref_strings.json` | String -> referencing functions |
+| `xref_calls.json` | Function -> `callers` / `callees` (`call` and `closure` edges) |
+| `xref_query.py` | CLI helper for the two xref JSON files |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+```bash
+cmake -S tests -B build/regression-tests
+cmake --build build/regression-tests --config Release
+ctest --test-dir build/regression-tests -C Release --output-on-failure
+```
+
+See [tests/README.md](tests/README.md) for integration test options.
+
+## Upstream
+
+https://github.com/worawit/blutter
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
+
+## Bilibili
+
+[Tech悠悠](https://space.bilibili.com/1934537611)
+
+## Sponsor
+
+USDT-TRC20:<br>
+[TRKeWXWc1GL7ARE1sX5rBDcYg9yStFsmnU](https://tronscan.org/#/address/TRKeWXWc1GL7ARE1sX5rBDcYg9yStFsmnU)
+
+USDT-Solana:<br>
+[BrKPdDdF8NY8k1f4A7RfN1inSDsxZ2d1atDHvGLjp23G](https://solscan.io/account/BrKPdDdF8NY8k1f4A7RfN1inSDsxZ2d1atDHvGLjp23G)
