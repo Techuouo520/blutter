@@ -86,8 +86,10 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 {
 	std::filesystem::create_directory(outDir);
 	std::ofstream of((outDir / "addNames.py").string());
+	of << "import ida_auto\n";
 	of << "import ida_funcs\n";
 	of << "import idaapi\n\n";
+	of << "def _apply_names():\n";
 
 	for (auto lib : app.libs) {
 		std::string lib_prefix = lib->GetName();
@@ -98,17 +100,17 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 				auto name = getFunctionName4Ida(*dartFn, cls_prefix);
 				const auto fnSize = dartFn->Size();
 				if (fnSize > 0) {
-					of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
+					of << std::format("\tida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
 				}
-				of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
+				of << std::format("\tidaapi.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
 				if (dartFn->HasMorphicCode()) {
 					const auto payloadAddr = dartFn->PayloadAddress();
 					const auto morphicAddr = dartFn->MonomorphicAddress();
 					if (payloadAddr != 0 && payloadAddr != ep) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("\tidaapi.set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_prefix, name.c_str(), ep);
 					}
 					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("\tidaapi.set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_prefix, name.c_str(), ep);
 					}
 				}
 			}
@@ -123,19 +125,148 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		std::replace(name.begin(), name.end(), '>', '@');
 		std::replace(name.begin(), name.end(), ',', '&');
 		std::replace(name.begin(), name.end(), ' ', '_');
-		of << std::format("idaapi.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
+		of << std::format("\tidaapi.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
 		if (stub->Size() == 0)
 			continue;
-		of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
+		of << std::format("\tida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
 	}
 
+#ifndef NO_CODE_ANALYSIS
+	auto escapePySingleQuoted = [](const std::string& s) {
+		constexpr size_t kMaxCmtLen = 512;
+		std::string out;
+		out.reserve(std::min(s.size(), kMaxCmtLen) + 16);
+		const size_t limit = std::min(s.size(), kMaxCmtLen);
+		for (size_t i = 0; i < limit; ++i) {
+			const unsigned char ch = static_cast<unsigned char>(s[i]);
+			switch (ch) {
+			case '\\': out += "\\\\"; break;
+			case '\'': out += "\\'"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\0': out += "\\x00"; break;
+			default: out.push_back(static_cast<char>(ch)); break;
+			}
+		}
+		if (s.size() > kMaxCmtLen)
+			out += "...";
+		return out;
+	};
 
-	// Note: create struct with a lot of member by ida script is very slow
-	//   use header file then adding comment is much faster
+	std::vector<std::pair<uint64_t, uint64_t>> closureXrefs;
+	std::vector<std::pair<uint64_t, std::string>> foldedComments;
+	for (auto lib : app.libs) {
+		if (lib->isInternal)
+			continue;
+		for (auto cls : lib->classes) {
+			for (auto dartFn : cls->Functions()) {
+				auto* data = dartFn->GetAnalyzedData();
+				if (!data)
+					continue;
+				for (const auto& ilPtr : data->il_insns) {
+					switch (ilPtr->Kind()) {
+					case ILInstr::Call: {
+						auto* call = static_cast<CallInstr*>(ilPtr.get());
+						if (call->FoldedTargetAddr() != 0)
+							closureXrefs.emplace_back(call->Start(), call->FoldedTargetAddr());
+						if (!call->FoldedExpr().empty())
+							foldedComments.emplace_back(call->Start(), call->ToString());
+						break;
+					}
+					case ILInstr::LoadArrayElement: {
+						auto* il = static_cast<LoadArrayElementInstr*>(ilPtr.get());
+						if (!il->comment.empty())
+							foldedComments.emplace_back(il->Start(), il->comment);
+						break;
+					}
+					case ILInstr::StoreArrayElement: {
+						auto* il = static_cast<StoreArrayElementInstr*>(ilPtr.get());
+						if (!il->comment.empty())
+							foldedComments.emplace_back(il->Start(), il->comment);
+						break;
+					}
+					case ILInstr::LoadField: {
+						auto* il = static_cast<LoadFieldInstr*>(ilPtr.get());
+						if (!il->comment.empty())
+							foldedComments.emplace_back(il->Start(), il->comment);
+						break;
+					}
+					case ILInstr::StoreField: {
+						auto* il = static_cast<StoreFieldInstr*>(ilPtr.get());
+						if (!il->comment.empty())
+							foldedComments.emplace_back(il->Start(), il->comment);
+						break;
+					}
+					default:
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	if (!closureXrefs.empty() || !foldedComments.empty()) {
+		of << "\nimport ida_bytes\nimport ida_xref\n";
+		of << "def apply_blutter_xrefs_and_comments():\n";
+		of << "\tclosure_xrefs = [\n";
+		for (const auto& [src, dst] : closureXrefs) {
+			of << std::format("\t\t({:#x}, {:#x}),\n", src, dst);
+		}
+		of << "\t]\n";
+		of << "\tfor src, dst in closure_xrefs:\n";
+		of << "\t\tida_xref.add_cref(src, dst, ida_xref.fl_CN | ida_xref.XREF_USER)\n";
+		of << "\tfolded_comments = [\n";
+		for (const auto& [ea, cmt] : foldedComments) {
+			of << std::format("\t\t({:#x}, '{}'),\n", ea, escapePySingleQuoted(cmt));
+		}
+		of << "\t]\n";
+		of << "\tfor ea, cmt in folded_comments:\n";
+		of << "\t\tida_bytes.set_cmt(ea, cmt, False)\n";
+	}
+#endif // NO_CODE_ANALYSIS
+
+	of << "\n_prev_auto = ida_auto.enable_auto(False)\n";
+	of << "try:\n";
+	of << "\tprint('Applying function names')\n";
+	of << "\t_apply_names()\n";
+#ifndef NO_CODE_ANALYSIS
+	if (!closureXrefs.empty() || !foldedComments.empty()) {
+		of << "\tprint('Applying closure xrefs and folded comments')\n";
+		of << "\tapply_blutter_xrefs_and_comments()\n";
+	}
+#endif // NO_CODE_ANALYSIS
+	of << "finally:\n";
+	of << "\tida_auto.enable_auto(_prev_auto)\n";
+	of << "print('Script finished! (Run applyStructs.py optionally for THR/PP struct offsets)')\n";
+
+	// Keep slow op_stroff struct application in a separate optional script.
+	std::ofstream sof((outDir / "applyStructs.py").string());
+	auto escapePyStructCmt = [](const std::string& s) {
+		std::string out;
+		out.reserve(s.size() + 16);
+		for (unsigned char ch : s) {
+			switch (ch) {
+			case '\\': out += "\\\\"; break;
+			case '\'': out += "\\'"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\0': out += "\\x00"; break;
+			default: out.push_back(static_cast<char>(ch)); break;
+			}
+		}
+		return out;
+	};
 	auto comments = DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
-	of << R"CBLOCK(
-import ida_struct
+	sof << R"CBLOCK(import ida_auto
+import idaapi
+import idc
 import os
+try:
+	import ida_struct
+except ImportError:
+	ida_struct = None
+import ida_typeinf
+
 def create_Dart_structs():
 	sid1 = idc.get_struc_id("DartThread")
 	if sid1 != idc.BADADDR:
@@ -144,18 +275,41 @@ def create_Dart_structs():
 	idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
 	sid1 = idc.import_type(-1, "DartThread")
 	sid2 = idc.import_type(-1, "DartObjectPool")
-	struc = ida_struct.get_struc(sid2)
+	pool_comments = [
 )CBLOCK";
 	for (const auto& [offset, comment] : comments) {
-		of << "\tida_struct.set_member_cmt(ida_struct.get_member(struc, " << offset << "), '''" << comment << "''', True)\n";
+		sof << "\t\t(" << offset << ", '" << escapePyStructCmt(comment) << "'),\n";
 	}
-	of << "\treturn sid1, sid2\n";
-	of << "thrs, pps = create_Dart_structs()\n";
+	sof << R"CBLOCK(	]
+	if ida_struct is not None:
+		struc = ida_struct.get_struc(sid2)
+		for off, cmt in pool_comments:
+			m = ida_struct.get_member(struc, off)
+			if m is not None:
+				ida_struct.set_member_cmt(m, cmt, True)
+	else:
+		tif = ida_typeinf.tinfo_t()
+		if tif.get_named_type(None, "DartObjectPool"):
+			udt = ida_typeinf.udt_type_data_t()
+			if tif.get_udt_details(udt):
+				off_to_idx = {udt[i].offset // 8: i for i in range(udt.size())}
+				for off, cmt in pool_comments:
+					idx = off_to_idx.get(off)
+					if idx is not None:
+						udt[idx].cmt = cmt
+				tif.create_udt(udt)
+				tif.set_named_type(None, "DartObjectPool", ida_typeinf.NTF_REPLACE)
+	return sid1, sid2
 
-	of << "print('Applying Thread and Object Pool struct')\n";
-	applyStruct4Ida(of);
-
-	of << "print('Script finished!')\n";
+_prev_auto = ida_auto.enable_auto(False)
+try:
+	thrs, pps = create_Dart_structs()
+	print('Applying Thread and Object Pool struct')
+)CBLOCK";
+	applyStruct4Ida(sof);
+	sof << "finally:\n";
+	sof << "\tida_auto.enable_auto(_prev_auto)\n";
+	sof << "print('applyStructs finished!')\n";
 }
 
 std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(std::string outFile)
@@ -246,8 +400,8 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 {
 	Disassembler disasmer;
 
-	of << "import ida_ua\n";
-	of << "insn = ida_ua.insn_t()\n";
+	of << "\timport ida_ua\n";
+	of << "\tinsn = ida_ua.insn_t()\n";
 
 	for (auto lib : app.libs) {
 		if (lib->isInternal)
@@ -271,14 +425,14 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 						else if (insn.ops[j].type == ARM64_OP_MEM)
 							reg = insn.ops[j].mem.base;
 						if (reg == CSREG_DART_THR) {
-							of << "ida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "idc.op_stroff(insn, " << (int)j << ", thrs, 0)\n";
+							of << "\tida_ua.decode_insn(insn, " << insn.address() << ")\n";
+							of << "\tidc.op_stroff(insn, " << (int)j << ", thrs, 0)\n";
 							break;
 						}
 						else if (reg == CSREG_DART_PP) {
 							// TODO: if it is not MEM operand, reg cannot be struct offset
-							of << "ida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "idc.op_stroff(insn, " << (int)j << ", pps, 0)\n";
+							of << "\tida_ua.decode_insn(insn, " << insn.address() << ")\n";
+							of << "\tidc.op_stroff(insn, " << (int)j << ", pps, 0)\n";
 							break;
 						}
 					}
