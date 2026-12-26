@@ -7,6 +7,7 @@
 #include "CodeAnalyzer.h"
 #include <numeric>
 #include <array>
+#include <sstream>
 
 // place static member because no DartFnBase source file
 intptr_t DartFnBase::lib_base;
@@ -193,16 +194,15 @@ std::string DartFunction::ToCallStatement(const std::vector<std::shared_ptr<VarI
 	return std::format("{}({})", callFn.c_str(), callArgs.c_str());
 }
 
-void DartFunction::PrintHead(std::ostream& of) const
+std::string DartFunction::FormatSignature() const
 {
-	//of << std::format("    {} /* addr: {:#x}, size: {:#x} */\n", func.ToCString(), ep, code_size);
 	auto zone = dart::Thread::Current()->zone();
 	auto& func = dart::Function::Handle(zone, ptr);
 
 	// Note: Signature is not dropped in aot when any named parameter is required. (from Function::IsRequiredAt() body)
 	const auto& sig = dart::FunctionType::Handle(zone, func.signature());
 
-	of << "  "; // indentation
+	std::ostringstream of;
 	if (is_closure)
 		of << "[closure] ";
 
@@ -267,44 +267,56 @@ void DartFunction::PrintHead(std::ostream& of) const
 		of << "(" << buffer.buffer() << ")";
 	}
 
-	if (is_async) {
+	if (is_async)
 		of << " async";
-	}
-	of << " {\n";
 
-	of << std::format("    // ** addr: {:#x}, size: {:#x}\n", ep_addr, size);
+	return of.str();
+}
+
+std::string DartFunction::FormatAsyncFlow() const
+{
 #ifndef NO_CODE_ANALYSIS
-	if (analyzedData != nullptr) {
-		constexpr size_t kMaxAsyncFlowSteps = 8;
-		std::vector<std::string> asyncSteps;
-		for (const auto& ilPtr : analyzedData->il_insns) {
-			if (ilPtr->Kind() != ILInstr::Call)
-				continue;
-			const auto* call = static_cast<const CallInstr*>(ilPtr.get());
-			const std::string& expr = call->FoldedExpr();
-			if (!expr.starts_with("await#") && !expr.starts_with("yield#"))
-				continue;
-			std::string step = expr;
-			if (const size_t sep = step.find("  ; resume@"); sep != std::string::npos)
-				step.resize(sep);
-			if (const size_t paren = step.find('('); paren != std::string::npos)
-				step.insert(paren, std::format("@{:#x}", call->Start()));
-			asyncSteps.push_back(std::move(step));
-		}
-		if (!asyncSteps.empty()) {
-			of << "    // ** async flow: ";
-			const size_t shown = std::min(asyncSteps.size(), kMaxAsyncFlowSteps);
-			for (size_t i = 0; i < shown; ++i) {
-				if (i > 0)
-					of << " -> ";
-				of << asyncSteps[i];
-			}
-			if (asyncSteps.size() > shown)
-				of << std::format(" -> ... (+{} more)", asyncSteps.size() - shown);
-			of << "\n";
-		}
+	if (analyzedData == nullptr)
+		return {};
+	constexpr size_t kMaxAsyncFlowSteps = 8;
+	std::vector<std::string> asyncSteps;
+	for (const auto& ilPtr : analyzedData->il_insns) {
+		if (ilPtr->Kind() != ILInstr::Call)
+			continue;
+		const auto* call = static_cast<const CallInstr*>(ilPtr.get());
+		const std::string& expr = call->FoldedExpr();
+		if (!expr.starts_with("await#") && !expr.starts_with("yield#"))
+			continue;
+		std::string step = expr;
+		if (const size_t sep = step.find("  ; resume@"); sep != std::string::npos)
+			step.resize(sep);
+		if (const size_t paren = step.find('('); paren != std::string::npos)
+			step.insert(paren, std::format("@{:#x}", call->Start()));
+		asyncSteps.push_back(std::move(step));
 	}
+	if (asyncSteps.empty())
+		return {};
+	std::ostringstream of;
+	const size_t shown = std::min(asyncSteps.size(), kMaxAsyncFlowSteps);
+	for (size_t i = 0; i < shown; ++i) {
+		if (i > 0)
+			of << " -> ";
+		of << asyncSteps[i];
+	}
+	if (asyncSteps.size() > shown)
+		of << std::format(" -> ... (+{} more)", asyncSteps.size() - shown);
+	return of.str();
+#else
+	return {};
 #endif
+}
+
+void DartFunction::PrintHead(std::ostream& of) const
+{
+	of << "  " << FormatSignature() << " {\n";
+	of << std::format("    // ** addr: {:#x}, size: {:#x}\n", ep_addr, size);
+	if (const std::string asyncFlow = FormatAsyncFlow(); !asyncFlow.empty())
+		of << "    // ** async flow: " << asyncFlow << "\n";
 }
 
 void DartFunction::PrintFoot(std::ostream& of) const

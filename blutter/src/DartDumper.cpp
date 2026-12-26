@@ -93,6 +93,28 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	of << "import ida_auto\n";
 	of << "import ida_funcs\n";
 	of << "import idaapi\n\n";
+	of << "def _ensure_func(start, end):\n";
+	of << "\tfc = ida_funcs.get_fchunk(start)\n";
+	of << "\tif fc is not None:\n";
+	of << "\t\tif fc.start_ea == start and not (fc.flags & ida_funcs.FUNC_TAIL):\n";
+	of << "\t\t\treturn\n";
+	of << "\t\tif fc.flags & ida_funcs.FUNC_TAIL:\n";
+	of << "\t\t\t_rm_tail = getattr(ida_funcs, 'remove_func_tail_ea', None)\n";
+	of << "\t\t\twhile fc is not None and (fc.flags & ida_funcs.FUNC_TAIL):\n";
+	of << "\t\t\t\towner_ea = getattr(fc, 'owner', idaapi.BADADDR)\n";
+	of << "\t\t\t\tif owner_ea == idaapi.BADADDR:\n";
+	of << "\t\t\t\t\tbreak\n";
+	of << "\t\t\t\tif _rm_tail is not None:\n";
+	of << "\t\t\t\t\tok = _rm_tail(owner_ea, fc.start_ea)\n";
+	of << "\t\t\t\telse:\n";
+	of << "\t\t\t\t\tpfn = ida_funcs.get_func(owner_ea)\n";
+	of << "\t\t\t\t\tok = ida_funcs.remove_func_tail(pfn, fc.start_ea) if pfn is not None else False\n";
+	of << "\t\t\t\tif not ok:\n";
+	of << "\t\t\t\t\tbreak\n";
+	of << "\t\t\t\tfc = ida_funcs.get_fchunk(start)\n";
+	of << "\t\telif fc.start_ea < start:\n";
+	of << "\t\t\tida_funcs.set_func_end(fc.start_ea, start)\n";
+	of << "\tida_funcs.add_func(start, end)\n\n";
 	of << "def _apply_names():\n";
 
 	for (auto lib : app.libs) {
@@ -104,7 +126,7 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 				auto name = getFunctionName4Ida(*dartFn, cls_prefix);
 				const auto fnSize = dartFn->Size();
 				if (fnSize > 0) {
-					of << std::format("\tida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
+					of << std::format("\t_ensure_func({:#x}, {:#x})\n", ep, ep + fnSize);
 				}
 				of << std::format("\tidaapi.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
 				if (dartFn->HasMorphicCode()) {
@@ -132,7 +154,7 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		of << std::format("\tidaapi.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
 		if (stub->Size() == 0)
 			continue;
-		of << std::format("\tida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
+		of << std::format("\t_ensure_func({:#x}, {:#x})\n", ep, ep + stub->Size());
 	}
 
 #ifndef NO_CODE_ANALYSIS
@@ -161,16 +183,47 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		return out;
 	};
 
+	const auto& pool = app.GetObjectPool();
+	const auto asmRoot = outDir.parent_path() / "asm";
+	std::map<int64_t, std::string> poolRawStrings;
+	std::map<int64_t, std::string> poolStrs;
+	std::vector<std::pair<uint64_t, int64_t>> poolRefs;
+	std::vector<std::pair<uint64_t, std::string>> funcComments;
 	std::vector<std::pair<uint64_t, uint64_t>> closureXrefs;
 	std::vector<std::pair<uint64_t, std::string>> foldedComments;
 	for (auto lib : app.libs) {
 		if (lib->isInternal)
 			continue;
+		const std::string relFile = std::filesystem::relative(lib->CreatePath(asmRoot.string().c_str()), outDir.parent_path()).generic_string();
 		for (auto cls : lib->classes) {
 			for (auto dartFn : cls->Functions()) {
+				std::string fcmt = "File: " + relFile + "\nSig: " + dartFn->FormatSignature();
+				if (const std::string asyncFlow = dartFn->FormatAsyncFlow(); !asyncFlow.empty())
+					fcmt += "\nAsync: " + asyncFlow;
+				funcComments.emplace_back(dartFn->Address(), std::move(fcmt));
+
 				auto* data = dartFn->GetAnalyzedData();
 				if (!data)
 					continue;
+				for (const auto& asmText : data->asmTexts.Data()) {
+					if (asmText.dataType != AsmText::PoolOffset)
+						continue;
+					const intptr_t poolIdx = dart::ObjectPool::IndexFromOffset(asmText.poolOffset);
+					if (poolIdx < 0 || poolIdx >= pool.Length())
+						continue;
+					if (!poolStrs.contains(asmText.poolOffset)) {
+						poolStrs.emplace(asmText.poolOffset, escapePySingleQuoted(getPoolObjectDescription(asmText.poolOffset, true)));
+						if (pool.TypeAt(poolIdx) == dart::ObjectPool::EntryType::kTaggedObject) {
+							const auto& obj = dart::Object::Handle(pool.ObjectAt(poolIdx));
+							if (!obj.IsNull() && obj.IsString()) {
+								std::string raw = dart::String::Cast(obj).ToCString();
+								if (!raw.empty())
+									poolRawStrings.emplace(asmText.poolOffset, escapePySingleQuoted(raw));
+							}
+						}
+					}
+					poolRefs.emplace_back(asmText.addr, asmText.poolOffset);
+				}
 				for (const auto& ilPtr : data->il_insns) {
 					switch (ilPtr->Kind()) {
 					case ILInstr::Call: {
@@ -213,9 +266,66 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		}
 	}
 
-	if (!closureXrefs.empty() || !foldedComments.empty()) {
-		of << "\nimport ida_bytes\nimport ida_xref\n";
+	if (!closureXrefs.empty() || !foldedComments.empty() || !poolRefs.empty() || !funcComments.empty()) {
+		of << "\nimport ida_bytes\nimport ida_ida\nimport ida_nalt\nimport ida_segment\nimport ida_strlist\nimport ida_xref\n";
 		of << "def apply_blutter_xrefs_and_comments():\n";
+		of << "\tfunc_comments = [\n";
+		for (const auto& [ea, cmt] : funcComments) {
+			of << std::format("\t\t({:#x}, '{}'),\n", ea, escapePySingleQuoted(cmt));
+		}
+		of << "\t]\n";
+		of << "\t_set_func_cmt = getattr(ida_funcs, 'set_func_cmt_ea', ida_funcs.set_func_cmt)\n";
+		of << "\tfor ea, cmt in func_comments:\n";
+		of << "\t\t_set_func_cmt(ea, cmt, False)\n";
+		of << "\tpool_str = {\n";
+		for (const auto& [off, text] : poolStrs) {
+			of << std::format("\t\t{:#x}: '{}',\n", off, text);
+		}
+		of << "\t}\n";
+		of << "\tpool_raw_strings = {\n";
+		for (const auto& [off, raw] : poolRawStrings) {
+			of << std::format("\t\t{:#x}: '{}',\n", off, raw);
+		}
+		of << "\t}\n";
+		of << "\tpool_refs = [\n";
+		for (const auto& [ea, off] : poolRefs) {
+			of << std::format("\t\t({:#x}, {:#x}),\n", ea, off);
+		}
+		of << "\t]\n";
+		of << "\tdef _get_segm_ea(name):\n";
+		of << "\t\tif hasattr(ida_segment, 'get_segment_ea_by_name'):\n";
+		of << "\t\t\treturn ida_segment.get_segment_ea_by_name(name)\n";
+		of << "\t\ts = ida_segment.get_segm_by_name(name)\n";
+		of << "\t\treturn s.start_ea if s is not None else idaapi.BADADDR\n";
+		of << "\tstr_ea_map = {}\n";
+		of << "\tif pool_raw_strings:\n";
+		of << "\t\told_seg_ea = _get_segm_ea('.dart_pp_str')\n";
+		of << "\t\tif old_seg_ea != idaapi.BADADDR:\n";
+		of << "\t\t\tida_segment.del_segm(old_seg_ea, ida_segment.SEGMOD_SILENT)\n";
+		of << "\t\tlast_seg = ida_segment.get_last_seg()\n";
+		of << "\t\tmax_ea = last_seg.end_ea if last_seg is not None else ida_ida.inf_get_max_ea()\n";
+		of << "\t\tbase_ea = (max_ea + 0xFFFF) & ~0xFFFF\n";
+		of << "\t\tblob = bytearray()\n";
+		of << "\t\tstr_spans = []\n";
+		of << "\t\tfor off, raw in pool_raw_strings.items():\n";
+		of << "\t\t\tdata = raw.encode('utf-8', 'ignore').replace(b'\\x00', b' ')\n";
+		of << "\t\t\tif not data:\n";
+		of << "\t\t\t\tcontinue\n";
+		of << "\t\t\tstr_ea = base_ea + len(blob)\n";
+		of << "\t\t\tstr_ea_map[off] = str_ea\n";
+		of << "\t\t\tblob.extend(data)\n";
+		of << "\t\t\tblob.append(0)\n";
+		of << "\t\t\tstr_spans.append((str_ea, len(data) + 1))\n";
+		of << "\t\tif blob and ida_segment.add_segm(0, base_ea, base_ea + len(blob), '.dart_pp_str', 'CONST'):\n";
+		of << "\t\t\tida_segment.set_segm_addressing(ida_segment.getseg(base_ea), 2) if not hasattr(ida_segment, 'get_segment_ea_by_name') else None\n";
+		of << "\t\t\tida_bytes.put_bytes(base_ea, bytes(blob))\n";
+		of << "\t\t\tfor str_ea, str_len in str_spans:\n";
+		of << "\t\t\t\tida_bytes.create_strlit(str_ea, str_len, ida_nalt.STRTYPE_C)\n";
+		of << "\tfor ea, off in pool_refs:\n";
+		of << "\t\tida_bytes.set_cmt(ea, pool_str[off], False)\n";
+		of << "\t\tstr_ea = str_ea_map.get(off)\n";
+		of << "\t\tif str_ea is not None:\n";
+		of << "\t\t\tida_xref.add_dref(ea, str_ea, ida_xref.dr_O | ida_xref.XREF_USER)\n";
 		of << "\tclosure_xrefs = [\n";
 		for (const auto& [src, dst] : closureXrefs) {
 			of << std::format("\t\t({:#x}, {:#x}),\n", src, dst);
@@ -230,6 +340,11 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		of << "\t]\n";
 		of << "\tfor ea, cmt in folded_comments:\n";
 		of << "\t\tida_bytes.set_cmt(ea, cmt, False)\n";
+		of << "\tif str_ea_map:\n";
+		of << "\t\ttry:\n";
+		of << "\t\t\tida_strlist.build_strlist()\n";
+		of << "\t\texcept Exception:\n";
+		of << "\t\t\tpass\n";
 	}
 #endif // NO_CODE_ANALYSIS
 
@@ -238,8 +353,8 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	of << "\tprint('Applying function names')\n";
 	of << "\t_apply_names()\n";
 #ifndef NO_CODE_ANALYSIS
-	if (!closureXrefs.empty() || !foldedComments.empty()) {
-		of << "\tprint('Applying closure xrefs and folded comments')\n";
+	if (!closureXrefs.empty() || !foldedComments.empty() || !poolRefs.empty() || !funcComments.empty()) {
+		of << "\tprint('Applying function comments, Dart strings (Shift+F12), pool comments and closure xrefs')\n";
 		of << "\tapply_blutter_xrefs_and_comments()\n";
 	}
 #endif // NO_CODE_ANALYSIS
@@ -318,6 +433,12 @@ try:
 	sof << "finally:\n";
 	sof << "\tida_auto.enable_auto(_prev_auto)\n";
 	sof << "print('applyStructs finished!')\n";
+
+	const std::filesystem::path idaSearchSrc = std::filesystem::path(FRIDA_TEMPLATE_DIR) / "blutter_search.py";
+	std::error_code ec;
+	if (std::filesystem::exists(idaSearchSrc, ec)) {
+		std::filesystem::copy_file(idaSearchSrc, outDir / "blutter_search.py", std::filesystem::copy_options::overwrite_existing, ec);
+	}
 }
 
 void DartDumper::DumpXrefs(std::filesystem::path outDir)
