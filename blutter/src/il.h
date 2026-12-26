@@ -314,8 +314,11 @@ public:
 
 	virtual std::string ToString() {
 		if (!foldedExpr.empty()) {
-			if (foldedIsCallSummary)
+			if (foldedIsCallSummary) {
+				if (foldedExpr.starts_with("return "))
+					return foldedExpr;
 				return std::format("r0 = {}", foldedExpr);
+			}
 			if (fnBase != nullptr)
 				return std::format("r0 = {}  ; {}", foldedExpr, fnBase->Name());
 			return std::format("r0 = {}  ; call {:#x}", foldedExpr, addr);

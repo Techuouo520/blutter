@@ -455,8 +455,51 @@ public:
 		spSlots.clear();
 	}
 
-	std::optional<FoldResult> OnCall(const std::string& fnName, const std::string& fullName) {
+	std::optional<FoldResult> OnCall(const std::string& fnName, const std::string& fullName, uint64_t resumeAddr = 0) {
 		hasSeenCall = true;
+		if (isAwaitStub(fnName, fullName) || isAwaitWithTypeCheckStub(fnName, fullName)) {
+			++awaitSeq;
+			const std::string awaitedExpr = lookupReg(kRegR0, "r0").expr;
+			std::string typeSuffix;
+			if (isAwaitWithTypeCheckStub(fnName, fullName)) {
+				if (auto r1It = regs.find(kRegR1); r1It != regs.end() && r1It->second.expr.size() >= 2 && r1It->second.expr.front() == '<' && r1It->second.expr.back() == '>')
+					typeSuffix = r1It->second.expr;
+			}
+			const std::string shortExpr = std::format("await#{}{}({})", awaitSeq, typeSuffix, awaitedExpr);
+			const std::string folded = (resumeAddr != 0)
+				? std::format("{}  ; resume@{:#x}", shortExpr, resumeAddr)
+				: shortExpr;
+			clobberCallerSaved();
+			TrackedVal val;
+			val.expr = shortExpr;
+			regs[kRegR0] = std::move(val);
+			return FoldResult{ folded, true };
+		}
+
+		if (isYieldStub(fnName, fullName)) {
+			++yieldSeq;
+			const std::string yieldedExpr = lookupReg(kRegR0, "r0").expr;
+			const std::string shortExpr = std::format("yield#{}({})", yieldSeq, yieldedExpr);
+			const std::string folded = (resumeAddr != 0)
+				? std::format("{}  ; resume@{:#x}", shortExpr, resumeAddr)
+				: shortExpr;
+			clobberCallerSaved();
+			return FoldResult{ folded, true };
+		}
+
+		if (isReturnAsyncStub(fnName, fullName)) {
+			std::string folded;
+			if (fnName == "ReturnAsyncStar" || fullName == "ReturnAsyncStarStub") {
+				folded = "return async*";
+			}
+			else {
+				const std::string retExpr = lookupReg(kRegR0, "r0").expr;
+				folded = std::format("return async {}", retExpr);
+			}
+			clobberCallerSaved();
+			return FoldResult{ std::move(folded), true };
+		}
+
 		if (isAllocateGrowableArray(fnName, fullName)) {
 			const int growableId = static_cast<int>(growables.size());
 			growables.push_back(TrackedGrowable{});
@@ -950,6 +993,24 @@ private:
 		return std::format("[fp+{:#x}]", offset);
 	}
 
+	static bool isAwaitStub(const std::string& fnName, const std::string& fullName) {
+		return fnName == "Await" || fullName == "AwaitStub";
+	}
+
+	static bool isAwaitWithTypeCheckStub(const std::string& fnName, const std::string& fullName) {
+		return fnName == "AwaitWithTypeCheck" || fullName == "AwaitWithTypeCheckStub";
+	}
+
+	static bool isYieldStub(const std::string& fnName, const std::string& fullName) {
+		return fnName == "YieldAsyncStar" || fullName == "YieldAsyncStarStub"
+			|| fnName == "SuspendSyncStarAtYield" || fullName == "SuspendSyncStarAtYieldStub";
+	}
+
+	static bool isReturnAsyncStub(const std::string& fnName, const std::string& fullName) {
+		return fnName == "ReturnAsync" || fnName == "ReturnAsyncNotFuture" || fnName == "ReturnAsyncStar"
+			|| fullName == "ReturnAsyncStub" || fullName == "ReturnAsyncNotFutureStub" || fullName == "ReturnAsyncStarStub";
+	}
+
 	static bool isAllocateGrowableArray(const std::string& fnName, const std::string& fullName) {
 		return fnName == "AllocateGrowableArray" || fullName.find("AllocateGrowableArray") != std::string::npos;
 	}
@@ -990,6 +1051,8 @@ private:
 	bool isClosureFn = false;
 	bool hasSeenClosureCtx = false;
 	bool hasSeenCall = false;
+	int awaitSeq = 0;
+	int yieldSeq = 0;
 	std::vector<TrackedArray> arrays;
 	std::vector<TrackedGrowable> growables;
 	std::vector<TrackedContext> contexts;

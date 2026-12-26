@@ -3897,7 +3897,7 @@ void FunctionAnalyzer::foldLiteralPatterns()
 				fnName = fn->Name();
 				fullName = fn->FullName();
 			}
-			if (auto folded = engine.OnCall(fnName, fullName); folded.has_value())
+			if (auto folded = engine.OnCall(fnName, fullName, il->End()); folded.has_value())
 				il->SetFoldedExpr(std::move(folded->expr), folded->isCallSummary, folded->targetAddr);
 			break;
 		}

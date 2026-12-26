@@ -351,6 +351,30 @@ static void testGrowableListFoldAndMapPropagation() {
 	expectTrue(emptyCmt.has_value() && *emptyCmt == "list = []", "growable_empty_list_comment");
 }
 
+static void testAsyncAwaitYieldAndReturn() {
+	LiteralFoldEngine eng({ 0x0f, 4, 1, 0x0f });
+	eng.OnCall("pickImage", "[package:image_picker/image_picker.dart] ImagePicker::pickImage");
+	auto aw1 = eng.OnCall("Await", "AwaitStub", 0x8e7b70);
+	expectEq(aw1, "await#1(pickImage())  ; resume@0x8e7b70", true, "await1_resume");
+
+	// Downstream ReturnAsyncNotFuture picks up await#1 result
+	auto ret1 = eng.OnCall("ReturnAsyncNotFuture", "ReturnAsyncNotFutureStub", 0x8e7b98);
+	expectEq(ret1, "return async await#1(pickImage())", true, "return_async_propagated");
+
+	// AwaitWithTypeCheck includes <Type> from r1
+	eng.OnCall("analyzeImage", "[package:app/scan.dart] Scanner::analyzeImage");
+	eng.OnLoadValue(1, "<String?>", false);
+	auto aw2 = eng.OnCall("AwaitWithTypeCheck", "AwaitWithTypeCheckStub", 0x8e7bc8);
+	expectEq(aw2, "await#2<String?>(analyzeImage())  ; resume@0x8e7bc8", true, "await2_typecheck");
+
+	// YieldAsyncStar and ReturnAsyncStar
+	eng.OnLoadValue(0, "\"chunk\"", true, "chunk");
+	auto y1 = eng.OnCall("YieldAsyncStar", "YieldAsyncStarStub", 0x900104);
+	expectEq(y1, "yield#1(\"chunk\")  ; resume@0x900104", true, "yield1_resume");
+	auto retStar = eng.OnCall("ReturnAsyncStar", "ReturnAsyncStarStub", 0x900120);
+	expectEq(retStar, "return async*", true, "return_async_star");
+}
+
 int main() {
 	testMapCompressedWithBoxAndBarrier();
 	testMapUncompressedOffsets();
@@ -366,5 +390,6 @@ int main() {
 	testRewriteClosureCtxExpr();
 	testClosure314ContextCaptureAndBody();
 	testGrowableListFoldAndMapPropagation();
+	testAsyncAwaitYieldAndReturn();
 	return 0;
 }
