@@ -11,6 +11,10 @@
 #include "DartThreadInfo.h"
 #include "CodeAnalyzer.h"
 
+#ifndef FRIDA_TEMPLATE_DIR
+#define FRIDA_TEMPLATE_DIR "scripts"
+#endif
+
 // TODO: move arm64 specific code to *_arm64 file
 
 static std::unordered_map<std::string, std::string> OP_MAP {
@@ -310,6 +314,191 @@ try:
 	sof << "finally:\n";
 	sof << "\tida_auto.enable_auto(_prev_auto)\n";
 	sof << "print('applyStructs finished!')\n";
+}
+
+void DartDumper::DumpXrefs(std::filesystem::path outDir)
+{
+#ifndef NO_CODE_ANALYSIS
+	auto escapeJson = [](const std::string& s) {
+		std::string out;
+		out.reserve(s.size() + 16);
+		for (unsigned char ch : s) {
+			switch (ch) {
+			case '"': out += "\\\""; break;
+			case '\\': out += "\\\\"; break;
+			case '\b': out += "\\b"; break;
+			case '\f': out += "\\f"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			default:
+				if (ch < 0x20)
+					out += std::format("\\u{:04x}", ch);
+				else
+					out.push_back(static_cast<char>(ch));
+				break;
+			}
+		}
+		return out;
+	};
+
+	struct StringRef {
+		std::string func;
+		uint64_t funcAddr;
+		std::string file;
+		uint64_t insnAddr;
+	};
+	struct StringEntry {
+		size_t total = 0;
+		std::vector<StringRef> refs;
+	};
+	struct CallEdge {
+		uint64_t peerAddr;
+		std::string peerName;
+		uint64_t insnAddr;
+		const char* kind;
+	};
+	struct CallNode {
+		std::string name;
+		std::string file;
+		std::vector<CallEdge> callers;
+		std::vector<CallEdge> callees;
+	};
+
+	constexpr size_t kMaxRefsPerString = 200;
+	std::map<std::string, StringEntry> stringXrefs;
+	std::map<uint64_t, CallNode> callXrefs;
+	const auto& pool = app.GetObjectPool();
+	const auto asmRoot = outDir / "asm";
+
+	for (auto lib : app.libs) {
+		if (lib->isInternal)
+			continue;
+		const std::string relFile = std::filesystem::relative(lib->CreatePath(asmRoot.string().c_str()), outDir).generic_string();
+		for (auto cls : lib->classes) {
+			for (auto dartFn : cls->Functions()) {
+				const uint64_t fnAddr = dartFn->Address();
+				const std::string fnName = dartFn->FullName();
+				auto& node = callXrefs[fnAddr];
+				node.name = fnName;
+				node.file = relFile;
+
+				auto* data = dartFn->GetAnalyzedData();
+				if (!data)
+					continue;
+
+				for (const auto& asmText : data->asmTexts.Data()) {
+					if (asmText.dataType == AsmText::PoolOffset) {
+						const intptr_t poolIdx = dart::ObjectPool::IndexFromOffset(asmText.poolOffset);
+						if (poolIdx >= 0 && poolIdx < pool.Length() && pool.TypeAt(poolIdx) == dart::ObjectPool::EntryType::kTaggedObject) {
+							const auto& obj = dart::Object::Handle(pool.ObjectAt(poolIdx));
+							if (!obj.IsNull() && obj.IsString()) {
+								std::string val = dart::String::Cast(obj).ToCString();
+								if (!val.empty()) {
+									auto& entry = stringXrefs[std::move(val)];
+									entry.total++;
+									if (entry.refs.size() < kMaxRefsPerString)
+										entry.refs.push_back(StringRef{ fnName, fnAddr, relFile, asmText.addr });
+								}
+							}
+						}
+					}
+					else if (asmText.dataType == AsmText::Call) {
+						auto* target = app.GetFunction(asmText.callAddress);
+						if (target != nullptr && !target->IsStub()) {
+							const uint64_t targetAddr = target->Address();
+							const std::string targetName = target->FullName();
+							node.callees.push_back(CallEdge{ targetAddr, targetName, asmText.addr, "call" });
+							auto& targetNode = callXrefs[targetAddr];
+							if (targetNode.name.empty())
+								targetNode.name = targetName;
+							targetNode.callers.push_back(CallEdge{ fnAddr, fnName, asmText.addr, "call" });
+						}
+					}
+				}
+
+				for (const auto& ilPtr : data->il_insns) {
+					if (ilPtr->Kind() != ILInstr::Call)
+						continue;
+					auto* call = static_cast<CallInstr*>(ilPtr.get());
+					const uint64_t targetAddr = call->FoldedTargetAddr();
+					if (targetAddr == 0)
+						continue;
+					auto* target = app.GetFunction(targetAddr);
+					if (target != nullptr && !target->IsStub()) {
+						const std::string targetName = target->FullName();
+						node.callees.push_back(CallEdge{ targetAddr, targetName, call->Start(), "closure" });
+						auto& targetNode = callXrefs[targetAddr];
+						if (targetNode.name.empty())
+							targetNode.name = targetName;
+						targetNode.callers.push_back(CallEdge{ fnAddr, fnName, call->Start(), "closure" });
+					}
+				}
+			}
+		}
+	}
+
+	{
+		std::ofstream sf((outDir / "xref_strings.json").string());
+		sf << "{\n";
+		bool firstKey = true;
+		for (const auto& [str, entry] : stringXrefs) {
+			if (!firstKey)
+				sf << ",\n";
+			firstKey = false;
+			sf << "  \"" << escapeJson(str) << "\": {\"total\": " << entry.total << ", \"refs\": [";
+			for (size_t i = 0; i < entry.refs.size(); ++i) {
+				if (i > 0)
+					sf << ", ";
+				const auto& r = entry.refs[i];
+				sf << std::format("{{\"func\": \"{}\", \"addr\": \"{:#x}\", \"file\": \"{}\", \"insn\": \"{:#x}\"}}",
+					escapeJson(r.func), r.funcAddr, escapeJson(r.file), r.insnAddr);
+			}
+			sf << "]}";
+		}
+		sf << "\n}\n";
+	}
+
+	{
+		std::ofstream cf((outDir / "xref_calls.json").string());
+		cf << "{\n";
+		bool firstNode = true;
+		for (const auto& [addr, node] : callXrefs) {
+			if (node.callers.empty() && node.callees.empty())
+				continue;
+			if (!firstNode)
+				cf << ",\n";
+			firstNode = false;
+			cf << std::format("  \"{:#x}\": {{\"name\": \"{}\", \"file\": \"{}\", \"callers\": [",
+				addr, escapeJson(node.name), escapeJson(node.file));
+			for (size_t i = 0; i < node.callers.size(); ++i) {
+				if (i > 0)
+					cf << ", ";
+				const auto& e = node.callers[i];
+				cf << std::format("{{\"addr\": \"{:#x}\", \"name\": \"{}\", \"insn\": \"{:#x}\", \"kind\": \"{}\"}}",
+					e.peerAddr, escapeJson(e.peerName), e.insnAddr, e.kind);
+			}
+			cf << "], \"callees\": [";
+			for (size_t i = 0; i < node.callees.size(); ++i) {
+				if (i > 0)
+					cf << ", ";
+				const auto& e = node.callees[i];
+				cf << std::format("{{\"addr\": \"{:#x}\", \"name\": \"{}\", \"insn\": \"{:#x}\", \"kind\": \"{}\"}}",
+					e.peerAddr, escapeJson(e.peerName), e.insnAddr, e.kind);
+			}
+			cf << "]}";
+		}
+		cf << "\n}\n";
+	}
+
+	const std::filesystem::path queryScriptSrc = std::filesystem::path(FRIDA_TEMPLATE_DIR) / "xref_query.py";
+	std::error_code ec;
+	if (std::filesystem::exists(queryScriptSrc, ec)) {
+		std::filesystem::copy_file(queryScriptSrc, outDir / "xref_query.py", std::filesystem::copy_options::overwrite_existing, ec);
+	}
+#else
+	(void)outDir;
+#endif // NO_CODE_ANALYSIS
 }
 
 std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(std::string outFile)

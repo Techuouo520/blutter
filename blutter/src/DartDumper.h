@@ -8,6 +8,7 @@ public:
 	DartDumper(DartApp& app) : app(app) {};
 
 	void Dump4Ida(std::filesystem::path outDir);
+	void DumpXrefs(std::filesystem::path outDir);
 
 	std::vector<std::pair<intptr_t, std::string>> DumpStructHeaderFile(std::string outFile);
 

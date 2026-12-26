@@ -56,6 +56,10 @@ int main(int argc, char** argv)
 #endif
 		dumper.DumpCode((outDir / "asm").string().c_str());
 		dumper.Dump4Ida(outDir / "ida_script");
+#ifndef NO_CODE_ANALYSIS
+		std::cout << "Generating xref indexes\n";
+		dumper.DumpXrefs(outDir);
+#endif
 
 		std::cout << "Generating Frida script\n";
 		FridaWriter fwriter{ app };
