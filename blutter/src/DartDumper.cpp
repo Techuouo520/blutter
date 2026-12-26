@@ -1,8 +1,10 @@
 #include "pch.h"
 #include "DartDumper.h"
+#include <cctype>
 #include <fstream>
 #include <format>
 #include <set>
+#include <unordered_set>
 #include <ranges>
 #include <iostream>
 #include <sstream>
@@ -381,6 +383,10 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	};
 	auto comments = DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
 	sof << R"CBLOCK(import ida_auto
+import ida_bytes
+import ida_pro
+import ida_typeinf
+import ida_ua
 import idaapi
 import idc
 import os
@@ -388,29 +394,53 @@ try:
 	import ida_struct
 except ImportError:
 	ida_struct = None
-import ida_typeinf
+
+def _get_struct_tid(name):
+	if hasattr(ida_typeinf, 'get_named_type_tid'):
+		tid = ida_typeinf.get_named_type_tid(name)
+		if tid != idc.BADADDR:
+			return tid
+	if ida_struct is not None:
+		sid = idc.get_struc_id(name)
+		if sid != idc.BADADDR:
+			return sid
+		return idc.import_type(-1, name)
+	return idc.BADADDR
+
+def _apply_stroff(insn, op_idx, tid):
+	if tid == idc.BADADDR:
+		return
+	path = ida_pro.tid_array(1)
+	path[0] = tid
+	ida_bytes.op_stroff(insn, op_idx, path.cast(), 1, 0)
 
 def create_Dart_structs():
-	sid1 = idc.get_struc_id("DartThread")
-	if sid1 != idc.BADADDR:
-		return sid1, idc.get_struc_id("DartObjectPool")
 	hdr_file = os.path.join(os.path.dirname(__file__), 'ida_dart_struct.h')
-	idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
-	sid1 = idc.import_type(-1, "DartThread")
-	sid2 = idc.import_type(-1, "DartObjectPool")
+	sid1 = _get_struct_tid("DartThread")
+	sid2 = _get_struct_tid("DartObjectPool")
+	if sid1 == idc.BADADDR or sid2 == idc.BADADDR:
+		with open(hdr_file, 'r', encoding='utf-8') as f:
+			decls = f.read()
+		if hasattr(ida_typeinf, 'parse_decls'):
+			ida_typeinf.parse_decls(None, decls, None, ida_typeinf.HTI_DCL | ida_typeinf.HTI_PAK1)
+		else:
+			idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
+		sid1 = _get_struct_tid("DartThread")
+		sid2 = _get_struct_tid("DartObjectPool")
 	pool_comments = [
 )CBLOCK";
 	for (const auto& [offset, comment] : comments) {
 		sof << "\t\t(" << offset << ", '" << escapePyStructCmt(comment) << "'),\n";
 	}
 	sof << R"CBLOCK(	]
-	if ida_struct is not None:
+	if ida_struct is not None and sid2 != idc.BADADDR:
 		struc = ida_struct.get_struc(sid2)
-		for off, cmt in pool_comments:
-			m = ida_struct.get_member(struc, off)
-			if m is not None:
-				ida_struct.set_member_cmt(m, cmt, True)
-	else:
+		if struc is not None:
+			for off, cmt in pool_comments:
+				m = ida_struct.get_member(struc, off)
+				if m is not None:
+					ida_struct.set_member_cmt(m, cmt, True)
+	elif sid2 != idc.BADADDR:
 		tif = ida_typeinf.tinfo_t()
 		if tif.get_named_type(None, "DartObjectPool"):
 			udt = ida_typeinf.udt_type_data_t()
@@ -427,7 +457,7 @@ def create_Dart_structs():
 _prev_auto = ida_auto.enable_auto(False)
 try:
 	thrs, pps = create_Dart_structs()
-	print('Applying Thread and Object Pool struct')
+	print('Applying Thread and Object Pool structs (DartCls_* structs imported into Local Types)')
 )CBLOCK";
 	applyStruct4Ida(sof);
 	sof << "finally:\n";
@@ -654,19 +684,16 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 	intptr_t num = pool.Length();
 
 	auto& obj = dart::Object::Handle();
-	for (intptr_t i = num - 1; i >= 0; i--) {
-		// the Dart Code access ObjectPool with offset that is not subtract by kHeapObjectTag (1)
-		//   so we have to add 1 to make the offset same as offset in the code
-		intptr_t offset = dart::ObjectPool::OffsetFromIndex(i) + 1;
+	for (intptr_t i = 0; i < num; i++) {
+		intptr_t offset = dart::ObjectPool::OffsetFromIndex(i);
 		std::string name;
 
 		auto objType = pool.TypeAt(i);
 		if (objType == dart::ObjectPool::EntryType::kTaggedObject) {
 			obj = pool.ObjectAt(i);
 			if (obj.IsUnlinkedCall()) {
-				// since Dart 3.10, target type might be kTaggedObject
-				auto unlinkTargetType = pool.TypeAt(i + 1);
-				if (unlinkTargetType == dart::ObjectPool::EntryType::kImmediate) {
+				auto unlinkTargetType = (i + 1 < num) ? pool.TypeAt(i + 1) : dart::ObjectPool::EntryType::kImmediate;
+				if (i + 1 < num && unlinkTargetType == dart::ObjectPool::EntryType::kImmediate) {
 					const auto imm = pool.RawValueAt(i + 1);
 					auto dartFn = app.GetFunction(imm - app.base());
 					if (dartFn != nullptr) {
@@ -676,14 +703,15 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 						name = std::format("UnlinkedCall_{:#x}_{:#x}", offset, imm - app.base());
 					}
 				}
-				else {
-					ASSERT(unlinkTargetType == dart::ObjectPool::EntryType::kTaggedObject);
+				else if (i + 1 < num) {
 					const auto imm = pool.RawValueAt(i + 1);
 					name = std::format("UnlinkedCall_{:#x}_tagged_{:#x}", offset, imm - app.base());
 				}
+				else {
+					name = std::format("UnlinkedCall_{:#x}", offset);
+				}
 			}
 			else {
-				// TODO: more meaningful variable name
 				name = std::format("Obj_{:#x}", offset);
 				auto comment = ObjectToString(obj);
 				comments.push_back(std::make_pair(offset, comment));
@@ -693,9 +721,6 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 			name = std::format("IMM_{:#x}_{:#x}", pool.RawValueAt(i), offset);
 		}
 		else if (objType == dart::ObjectPool::EntryType::kNativeFunction) {
-			// the name of NativeFunction can be retrieved from dart::NativeSymbolResolver::LookupSymbolName
-			//   but normally flutter code never access it
-			// if we use the name, we should cache it because many Pool Objects reference same NativeFunction
 			name = std::format("NativeFn_{:#x}_{:#x}", pool.RawValueAt(i), offset);
 		}
 		else {
@@ -705,7 +730,85 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 		of << "\t__int64 " << name << ";\n";
 	}
 
-	of << "} DartObjectPool;\n";
+	of << "} DartObjectPool;\n\n";
+
+	// Export non-framework Dart classes with tagged-pointer-adjusted offsets (offset - 1)
+	// so pressing 'T' on [X0, #0x17] in IDA resolves directly with delta=0.
+	static const std::unordered_set<std::string_view> kCKeywords = {
+		"auto", "break", "case", "char", "const", "continue", "default", "do",
+		"double", "else", "enum", "extern", "float", "for", "goto", "if",
+		"inline", "int", "long", "register", "restrict", "return", "short",
+		"signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+		"unsigned", "void", "volatile", "while", "class", "namespace", "template",
+		"bool", "true", "false", "this", "new", "delete", "operator", "virtual"
+	};
+	auto sanitizeCIdent = [&](const std::string& raw) {
+		std::string out;
+		out.reserve(raw.size() + 2);
+		for (unsigned char c : raw) {
+			if (std::isalnum(c) || c == '_')
+				out.push_back(static_cast<char>(c));
+			else
+				out.push_back('_');
+		}
+		if (out.empty() || std::isdigit(static_cast<unsigned char>(out.front())) || kCKeywords.contains(out))
+			out.insert(out.begin(), '_');
+		return out;
+	};
+
+	of << std::dec << "#pragma pack(push, 1)\n";
+	std::unordered_set<std::string> emittedStructs;
+	for (auto lib : app.libs) {
+		if (lib->isInternal || lib->url.starts_with("dart:") ||
+			lib->url.starts_with("package:flutter/") || lib->url.starts_with("package:flutter_"))
+			continue;
+		for (auto dartCls : lib->classes) {
+			if (dartCls->IsTopClass())
+				continue;
+			// Collect instance fields along inheritance chain (offset -> field)
+			std::map<uint32_t, const DartField*> fieldByOff;
+			for (DartClass* cur = dartCls; cur != nullptr; cur = cur->Parent()) {
+				for (auto* f : cur->Fields()) {
+					if (!f->IsStatic() && f->Offset() >= 8) {
+						fieldByOff.emplace(f->Offset(), f);
+					}
+				}
+			}
+			if (fieldByOff.empty())
+				continue;
+
+			std::string sname = "DartCls_" + sanitizeCIdent(dartCls->Name());
+			if (!emittedStructs.insert(sname).second) {
+				sname = std::format("DartCls_{}_{}", sanitizeCIdent(dartCls->Name()), dartCls->Id());
+				if (!emittedStructs.insert(sname).second)
+					continue;
+			}
+
+			of << "typedef struct " << sname << " {\n";
+			uint32_t curOff = 0;
+			int padIdx = 0;
+			std::unordered_set<std::string> usedFieldNames;
+			for (const auto& [dartOff, f] : fieldByOff) {
+				const uint32_t taggedOff = dartOff - 1; // kHeapObjectTag = 1
+				if (taggedOff < curOff)
+					continue;
+				if (taggedOff > curOff) {
+					of << std::format("\tunsigned char _pad{}[{}];\n", padIdx++, taggedOff - curOff);
+					curOff = taggedOff;
+				}
+				std::string fname = sanitizeCIdent(f->Name());
+				if (!usedFieldNames.insert(fname).second) {
+					fname = std::format("{}_{:#x}", fname, taggedOff);
+					usedFieldNames.insert(fname);
+				}
+				const uint32_t fsize = dartCls->UnboxedFieldsBitmap().Get(dartOff / dart::kCompressedWordSize) ? 8 : dart::kCompressedWordSize;
+				of << "\t" << (fsize == 8 ? "__int64 " : "unsigned int ") << fname << ";\n";
+				curOff += fsize;
+			}
+			of << "} " << sname << ";\n";
+		}
+	}
+	of << "#pragma pack(pop)\n";
 
 	return comments;
 }
@@ -713,9 +816,8 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 void DartDumper::applyStruct4Ida(std::ostream& of)
 {
 	Disassembler disasmer;
-
-	of << "\timport ida_ua\n";
-	of << "\tinsn = ida_ua.insn_t()\n";
+	std::vector<std::pair<uint64_t, int>> thrOps;
+	std::vector<std::pair<uint64_t, int>> ppOps;
 
 	for (auto lib : app.libs) {
 		if (lib->isInternal)
@@ -733,20 +835,15 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 					const auto op_count = insn.op_count();
 
 					for (uint8_t j = 0; j < op_count; j++) {
-						auto reg = ARM64_REG_INVALID;
-						if (insn.ops[j].type == ARM64_OP_REG)
-							reg = insn.ops[j].reg;
-						else if (insn.ops[j].type == ARM64_OP_MEM)
-							reg = insn.ops[j].mem.base;
+						if (insn.ops[j].type != ARM64_OP_MEM || insn.ops[j].mem.disp == 0)
+							continue;
+						const auto reg = insn.ops[j].mem.base;
 						if (reg == CSREG_DART_THR) {
-							of << "\tida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "\tidc.op_stroff(insn, " << (int)j << ", thrs, 0)\n";
+							thrOps.emplace_back(insn.address(), (int)j);
 							break;
 						}
 						else if (reg == CSREG_DART_PP) {
-							// TODO: if it is not MEM operand, reg cannot be struct offset
-							of << "\tida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "\tidc.op_stroff(insn, " << (int)j << ", pps, 0)\n";
+							ppOps.emplace_back(insn.address(), (int)j);
 							break;
 						}
 					}
@@ -754,6 +851,25 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 			}
 		}
 	}
+
+	of << "\tinsn = ida_ua.insn_t()\n";
+	of << "\tthr_ops = [\n";
+	for (const auto& [ea, opIdx] : thrOps) {
+		of << std::format("\t\t({:#x}, {}),\n", ea, opIdx);
+	}
+	of << "\t]\n";
+	of << "\tfor ea, op_idx in thr_ops:\n";
+	of << "\t\tif ida_ua.decode_insn(insn, ea):\n";
+	of << "\t\t\t_apply_stroff(insn, op_idx, thrs)\n";
+
+	of << "\tpp_ops = [\n";
+	for (const auto& [ea, opIdx] : ppOps) {
+		of << std::format("\t\t({:#x}, {}),\n", ea, opIdx);
+	}
+	of << "\t]\n";
+	of << "\tfor ea, op_idx in pp_ops:\n";
+	of << "\t\tif ida_ua.decode_insn(insn, ea):\n";
+	of << "\t\t\t_apply_stroff(insn, op_idx, pps)\n";
 }
 
 const std::string& DartDumper::getQuoteString(dart::Object& obj)
