@@ -16,6 +16,7 @@ public:
 		CheckStackOverflow,
 		CallLeafRuntime,
 		LoadValue,
+		StoreObjectPool,
 		ClosureCall,
 		MoveReg,
 		DecompressPointer,
@@ -185,7 +186,7 @@ public:
 
 class StoreObjectPoolInstr : public ILInstr {
 public:
-	StoreObjectPoolInstr(AddrRange addrRange, A64::Register srcReg, int64_t offset) : ILInstr(LoadValue, addrRange), srcReg(srcReg), offset(offset) {}
+	StoreObjectPoolInstr(AddrRange addrRange, A64::Register srcReg, int64_t offset) : ILInstr(StoreObjectPool, addrRange), srcReg(srcReg), offset(offset) {}
 	StoreObjectPoolInstr() = delete;
 	StoreObjectPoolInstr(StoreObjectPoolInstr&&) = delete;
 	StoreObjectPoolInstr& operator=(const StoreObjectPoolInstr&) = delete;
@@ -222,6 +223,10 @@ public:
 
 	virtual std::string ToString() {
 		return "DecompressPointer " + dst.Name();
+	}
+
+	VarStorage Dst() const {
+		return dst;
 	}
 
 protected:
@@ -308,9 +313,34 @@ public:
 	CallInstr& operator=(const CallInstr&) = delete;
 
 	virtual std::string ToString() {
+		if (!foldedExpr.empty()) {
+			if (foldedIsCallSummary)
+				return std::format("r0 = {}", foldedExpr);
+			if (fnBase != nullptr)
+				return std::format("r0 = {}  ; {}", foldedExpr, fnBase->Name());
+			return std::format("r0 = {}  ; call {:#x}", foldedExpr, addr);
+		}
 		if (fnBase != nullptr)
 			return std::format("r0 = {}()", fnBase->Name());
 		return std::format("r0 = call {:#x}", addr);
+	}
+
+	void SetFoldedExpr(std::string expr, bool isCallSummary = false, uint64_t targetAddr = 0) {
+		foldedExpr = std::move(expr);
+		foldedIsCallSummary = isCallSummary;
+		foldedTargetAddr = targetAddr;
+	}
+
+	const std::string& FoldedExpr() const {
+		return foldedExpr;
+	}
+
+	bool FoldedIsCallSummary() const {
+		return foldedIsCallSummary;
+	}
+
+	uint64_t FoldedTargetAddr() const {
+		return foldedTargetAddr;
 	}
 
 	DartFnBase* GetFunction() {
@@ -324,6 +354,9 @@ public:
 protected:
 	DartFnBase* fnBase;
 	uint64_t addr;
+	std::string foldedExpr;
+	bool foldedIsCallSummary = false;
+	uint64_t foldedTargetAddr = 0;
 };
 
 class ReturnInstr : public ILInstr {
@@ -480,13 +513,20 @@ public:
 	LoadArrayElementInstr& operator=(const LoadArrayElementInstr&) = delete;
 
 	virtual std::string ToString() {
+		if (!comment.empty())
+			return std::format("ArrayLoad: {} = {}[{}]  ; {}  /* {} */", dstReg.Name(), arrReg.Name(), idx.Name(), arrayOp.ToString(), comment);
 		return std::format("ArrayLoad: {} = {}[{}]  ; {}", dstReg.Name(), arrReg.Name(), idx.Name(), arrayOp.ToString());
+	}
+
+	void SetComment(std::string c) {
+		comment = std::move(c);
 	}
 
 	A64::Register dstReg;
 	A64::Register arrReg;
 	VarStorage idx;
 	ArrayOp arrayOp;
+	std::string comment;
 };
 
 class StoreArrayElementInstr : public ILInstr {
@@ -498,13 +538,20 @@ public:
 	StoreArrayElementInstr& operator=(const StoreArrayElementInstr&) = delete;
 
 	virtual std::string ToString() {
+		if (!comment.empty())
+			return std::format("ArrayStore: {}[{}] = {}  ; {}  /* {} */", arrReg.Name(), idx.Name(), valReg.Name(), arrayOp.ToString(), comment);
 		return std::format("ArrayStore: {}[{}] = {}  ; {}", arrReg.Name(), idx.Name(), valReg.Name(), arrayOp.ToString());
+	}
+
+	void SetComment(std::string c) {
+		comment = std::move(c);
 	}
 
 	A64::Register valReg;
 	A64::Register arrReg;
 	VarStorage idx;
 	ArrayOp arrayOp;
+	std::string comment;
 };
 
 class LoadFieldInstr : public ILInstr {
@@ -516,12 +563,19 @@ public:
 	LoadFieldInstr& operator=(const LoadFieldInstr&) = delete;
 
 	virtual std::string ToString() {
+		if (!comment.empty())
+			return std::format("LoadField: {} = {}->field_{:x}  /* {} */", dstReg.Name(), objReg.Name(), offset, comment);
 		return std::format("LoadField: {} = {}->field_{:x}", dstReg.Name(), objReg.Name(), offset);
+	}
+
+	void SetComment(std::string c) {
+		comment = std::move(c);
 	}
 
 	A64::Register dstReg;
 	A64::Register objReg;
 	uint32_t offset;
+	std::string comment;
 };
 
 class StoreFieldInstr : public ILInstr {
@@ -535,12 +589,19 @@ public:
 	StoreFieldInstr& operator=(const StoreFieldInstr&) = delete;
 
 	virtual std::string ToString() {
+		if (!comment.empty())
+			return std::format("StoreField: {}->field_{:x} = {}  /* {} */", objReg.Name(), offset, valReg.Name(), comment);
 		return std::format("StoreField: {}->field_{:x} = {}", objReg.Name(), offset, valReg.Name());
+	}
+
+	void SetComment(std::string c) {
+		comment = std::move(c);
 	}
 
 	A64::Register valReg;
 	A64::Register objReg;
 	uint32_t offset;
+	std::string comment;
 };
 
 class InitLateStaticFieldInstr : public ILInstr {
@@ -560,6 +621,10 @@ public:
 		return field.Name();
 	}
 
+	VarStorage Dst() const {
+		return dst;
+	}
+
 protected:
 	VarStorage dst;
 	DartField& field;
@@ -577,6 +642,14 @@ public:
 		return std::format("{} = LoadStaticField({:#x})", dstReg.Name(), fieldOffset);
 	}
 
+	A64::Register DstReg() const {
+		return dstReg;
+	}
+
+	uint32_t FieldOffset() const {
+		return fieldOffset;
+	}
+
 protected:
 	A64::Register dstReg;
 	uint32_t fieldOffset;
@@ -585,7 +658,7 @@ protected:
 class StoreStaticFieldInstr : public ILInstr {
 public:
 	StoreStaticFieldInstr(AddrRange addrRange, A64::Register valReg, uint32_t fieldOffset)
-		: ILInstr(LoadStaticField, addrRange), valReg(valReg), fieldOffset(fieldOffset) {}
+		: ILInstr(StoreStaticField, addrRange), valReg(valReg), fieldOffset(fieldOffset) {}
 	StoreStaticFieldInstr() = delete;
 	StoreStaticFieldInstr(StoreStaticFieldInstr&&) = delete;
 	StoreStaticFieldInstr& operator=(const StoreStaticFieldInstr&) = delete;

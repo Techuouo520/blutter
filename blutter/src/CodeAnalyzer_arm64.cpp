@@ -3,6 +3,7 @@
 #include "DartApp.h"
 #include "VarValue.h"
 #include "DartThreadInfo.h"
+#include "LiteralFolder.h"
 #include <source_location>
 #include <unordered_set>
 
@@ -255,10 +256,11 @@ struct StoreLocalResult {
 class FunctionAnalyzer
 {
 public:
-	FunctionAnalyzer(AnalyzedFnData* fnInfo, DartFunction* dartFn, AsmInstructions& asm_insns, DartApp& app)
-		: fnInfo{ fnInfo }, dartFn{ dartFn }, asm_insns{ asm_insns }, app{ app } {}
+	FunctionAnalyzer(AnalyzedFnData* fnInfo, DartFunction* dartFn, AsmInstructions& asm_insns, DartApp& app, ClosureContextTable& closureContexts)
+		: fnInfo{ fnInfo }, dartFn{ dartFn }, asm_insns{ asm_insns }, app{ app }, closureContexts{ closureContexts } {}
 
 	void asm2il();
+	void foldLiteralPatterns();
 
 	// returns an instruction after the prologue
 	void handlePrologue(AsmIterator& insItr, uint64_t endPrologueAddr);
@@ -335,6 +337,7 @@ private:
 	DartFunction* dartFn;
 	AsmInstructions& asm_insns;
 	DartApp& app;
+	ClosureContextTable& closureContexts;
 };
 
 typedef std::unique_ptr<ILInstr>(FunctionAnalyzer::* AsmMatcherFn)(AsmIterator& insn);
@@ -3653,11 +3656,369 @@ void FunctionAnalyzer::asm2il()
 			++insn;
 		}
 	} while (!insn.IsEnd());
+
+	foldLiteralPatterns();
+}
+
+void FunctionAnalyzer::foldLiteralPatterns()
+{
+	if (fnInfo->il_insns.empty() || asm_insns.Count() == 0)
+		return;
+
+	auto findCsInsn = [&](uint64_t addr, size_t& cursor) -> const cs_insn* {
+		const size_t total = asm_insns.Count();
+		while (cursor < total && asm_insns.Ptr(cursor)->address < addr)
+			++cursor;
+		if (cursor < total && asm_insns.Ptr(cursor)->address == addr)
+			return asm_insns.Ptr(cursor);
+		return nullptr;
+	};
+
+	std::unordered_set<uint64_t> branchTargets;
+	size_t scanCursor = 0;
+	for (const auto& ilPtr : fnInfo->il_insns) {
+		if (ilPtr->Kind() == ILInstr::BranchIfSmi) {
+			auto* b = static_cast<BranchIfSmiInstr*>(ilPtr.get());
+			branchTargets.insert(static_cast<uint64_t>(b->branchAddr));
+		}
+		else if (ilPtr->Kind() == ILInstr::Unknown) {
+			const cs_insn* ins = findCsInsn(ilPtr->Start(), scanCursor);
+			if (!ins || !ins->detail)
+				continue;
+			const auto& a64 = ins->detail->arm64;
+			switch (ins->id) {
+			case ARM64_INS_B:
+				if (a64.op_count >= 1 && a64.operands[0].type == ARM64_OP_IMM)
+					branchTargets.insert(static_cast<uint64_t>(a64.operands[0].imm));
+				break;
+			case ARM64_INS_CBZ:
+			case ARM64_INS_CBNZ:
+				if (a64.op_count >= 2 && a64.operands[1].type == ARM64_OP_IMM)
+					branchTargets.insert(static_cast<uint64_t>(a64.operands[1].imm));
+				break;
+			case ARM64_INS_TBZ:
+			case ARM64_INS_TBNZ:
+				if (a64.op_count >= 3 && a64.operands[2].type == ARM64_OP_IMM)
+					branchTargets.insert(static_cast<uint64_t>(a64.operands[2].imm));
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	const LiteralFoldConfig cfg{
+		static_cast<int64_t>(dart::Array::data_offset() - dart::kHeapObjectTag),
+		static_cast<int64_t>(dart::kCompressedWordSize),
+		static_cast<int64_t>(dart::kSmiTagSize),
+		static_cast<int64_t>(dart::Context::variable_offset(0) - dart::kHeapObjectTag),
+	};
+	LiteralFoldEngine engine(cfg);
+	for (const auto& param : fnInfo->params.params) {
+		engine.SetParamName(param.valReg.IsSet() ? static_cast<int>(param.valReg) : -1, param.localOffset, param.name);
+	}
+	engine.SetClosureContextRoot(fnInfo->closureContextReg.IsSet() ? static_cast<int>(fnInfo->closureContextReg) : -1, fnInfo->closureContextLocalOffset);
+	size_t asmCursor = 0;
+
+	auto regNameSafe = [](A64::Register r) -> const char* {
+		return r.IsSet() ? r.Name() : "";
+	};
+
+	for (size_t ilIdx = 0; ilIdx < fnInfo->il_insns.size(); ++ilIdx) {
+		auto& ilPtr = fnInfo->il_insns[ilIdx];
+		if (branchTargets.contains(ilPtr->Start()))
+			engine.ResetBlock();
+
+		switch (ilPtr->Kind()) {
+		case ILInstr::EnterFrame:
+		case ILInstr::LeaveFrame:
+		case ILInstr::Return:
+			engine.ResetBlock();
+			break;
+		case ILInstr::AllocateStack:
+			engine.OnSpAdjust();
+			break;
+		case ILInstr::SetupParameters: {
+			for (const auto& param : fnInfo->params.params) {
+				engine.SetParamName(param.valReg.IsSet() ? static_cast<int>(param.valReg) : -1, param.localOffset, param.name);
+			}
+			engine.SetClosureContextRoot(fnInfo->closureContextReg.IsSet() ? static_cast<int>(fnInfo->closureContextReg) : -1, fnInfo->closureContextLocalOffset);
+			break;
+		}
+		case ILInstr::LoadValue: {
+			auto* il = static_cast<LoadValueInstr*>(ilPtr.get());
+			auto& item = il->GetValue();
+			bool isStr = false;
+			std::string rawStr;
+			std::optional<int64_t> intVal;
+			uint64_t closureAddr = 0;
+			if (auto* v = item.Value(); v != nullptr && v->HasValue()) {
+				if (v->RawTypeId() == dart::kArrayCid && il->dstReg == A64::ARGS_DESC_REG) {
+					const auto& arr = dart::Array::Handle(item.Get<VarArray>()->ptr);
+					if (!arr.IsNull() && arr.Length() >= 4) {
+						auto& o0 = dart::Object::Handle(arr.At(0));
+						auto& o1 = dart::Object::Handle(arr.At(1));
+						auto& o2 = dart::Object::Handle(arr.At(2));
+						auto& o3 = dart::Object::Handle(arr.At(3));
+						if (o0.IsSmi() && o1.IsSmi() && o2.IsSmi() && o3.IsSmi()) {
+							CallArgsDesc desc;
+							desc.typeArgsLen = dart::Smi::Cast(o0).Value();
+							desc.count = dart::Smi::Cast(o1).Value();
+							desc.size = dart::Smi::Cast(o2).Value();
+							desc.positionalCount = dart::Smi::Cast(o3).Value();
+							bool validNamed = true;
+							for (intptr_t idx = 4; idx + 1 < arr.Length(); idx += 2) {
+								auto& nameObj = dart::Object::Handle(arr.At(idx));
+								if (nameObj.IsNull())
+									break;
+								auto& posObj = dart::Object::Handle(arr.At(idx + 1));
+								if (!nameObj.IsString() || !posObj.IsSmi()) {
+									validNamed = false;
+									break;
+								}
+								desc.namedArgs.emplace_back(dart::String::Cast(nameObj).ToCString(), dart::Smi::Cast(posObj).Value());
+							}
+							if (validNamed) {
+								engine.OnLoadArgsDesc(static_cast<int>(il->dstReg), item.Name(), std::move(desc));
+								break;
+							}
+						}
+					}
+				}
+				if (v->RawTypeId() == dart::kStringCid) {
+					isStr = true;
+					rawStr = item.Get<VarString>()->str;
+				}
+				else if (v->RawTypeId() == dart::kIntegerCid) {
+					intVal = item.Get<VarInteger>()->val;
+				}
+			}
+			if (item.Storage().kind == VarStorage::Pool) {
+				const intptr_t poolIdx = dart::ObjectPool::IndexFromOffset(item.Storage().offset);
+				auto& pool = app.GetObjectPool();
+				if (poolIdx >= 0 && poolIdx < pool.Length() && pool.TypeAt(poolIdx) == dart::ObjectPool::EntryType::kTaggedObject) {
+					const auto& obj = dart::Object::Handle(pool.ObjectAt(poolIdx));
+					if (!obj.IsNull() && obj.GetClassId() == dart::kFunctionCid) {
+						const uint64_t ep = dart::Function::Cast(obj).entry_point() - app.base();
+						if (auto* fnBase = app.GetFunction(ep); fnBase != nullptr && !fnBase->IsStub())
+							closureAddr = fnBase->Address();
+					}
+				}
+			}
+			engine.OnLoadValue(static_cast<int>(il->dstReg), item.Name(), isStr, std::move(rawStr), intVal, closureAddr);
+			break;
+		}
+		case ILInstr::MoveReg: {
+			auto* il = static_cast<MoveRegInstr*>(ilPtr.get());
+			engine.OnMoveReg(static_cast<int>(il->dstReg), static_cast<int>(il->srcReg), regNameSafe(il->srcReg));
+			break;
+		}
+		case ILInstr::DecompressPointer: {
+			auto* il = static_cast<DecompressPointerInstr*>(ilPtr.get());
+			if (il->Dst().kind == VarStorage::Register)
+				engine.OnDecompressPointer(static_cast<int>(il->Dst().reg));
+			break;
+		}
+		case ILInstr::BoxInt64: {
+			auto* il = static_cast<BoxInt64Instr*>(ilPtr.get());
+			engine.OnBoxInt64(static_cast<int>(il->objReg), static_cast<int>(il->srcReg), regNameSafe(il->srcReg));
+			break;
+		}
+		case ILInstr::LoadInt32: {
+			auto* il = static_cast<LoadInt32Instr*>(ilPtr.get());
+			engine.OnLoadInt32(static_cast<int>(il->dstReg), static_cast<int>(il->srcObjReg), regNameSafe(il->srcObjReg));
+			break;
+		}
+		case ILInstr::AllocateObject: {
+			auto* il = static_cast<AllocateObjectInstr*>(ilPtr.get());
+			engine.OnAllocateObject(static_cast<int>(il->dstReg), il->dartCls.Name());
+			break;
+		}
+		case ILInstr::LoadField: {
+			auto* il = static_cast<LoadFieldInstr*>(ilPtr.get());
+			engine.OnLoadField(static_cast<int>(il->dstReg), static_cast<int>(il->objReg), regNameSafe(il->objReg), il->offset, ilIdx);
+			break;
+		}
+		case ILInstr::LoadArrayElement: {
+			auto* il = static_cast<LoadArrayElementInstr*>(ilPtr.get());
+			std::optional<int64_t> idxImm;
+			if (il->idx.kind == VarStorage::SmallImm)
+				idxImm = il->idx.offset;
+			engine.OnLoadArrayElement(static_cast<int>(il->dstReg), static_cast<int>(il->arrReg), regNameSafe(il->arrReg), il->idx.Name(), idxImm, ilIdx);
+			break;
+		}
+		case ILInstr::LoadStaticField: {
+			auto* il = static_cast<LoadStaticFieldInstr*>(ilPtr.get());
+			engine.OnLoadStaticField(static_cast<int>(il->DstReg()), il->FieldOffset());
+			break;
+		}
+		case ILInstr::InitLateStaticField: {
+			auto* il = static_cast<InitLateStaticFieldInstr*>(ilPtr.get());
+			if (il->Dst().kind == VarStorage::Register)
+				engine.OnInitLateStaticField(static_cast<int>(il->Dst().reg), il->ValueExpression());
+			break;
+		}
+		case ILInstr::StoreArrayElement: {
+			auto* il = static_cast<StoreArrayElementInstr*>(ilPtr.get());
+			if (il->idx.kind == VarStorage::SmallImm)
+				engine.OnStoreArrayElement(static_cast<int>(il->arrReg), il->idx.offset, static_cast<int>(il->valReg), regNameSafe(il->valReg), ilIdx);
+			break;
+		}
+		case ILInstr::StoreField: {
+			auto* il = static_cast<StoreFieldInstr*>(ilPtr.get());
+			engine.OnStoreField(static_cast<int>(il->objReg), il->offset, static_cast<int>(il->valReg), regNameSafe(il->valReg), ilIdx);
+			break;
+		}
+		case ILInstr::WriteBarrier:
+			engine.OnWriteBarrier();
+			break;
+		case ILInstr::Call: {
+			auto* il = static_cast<CallInstr*>(ilPtr.get());
+			std::string fnName;
+			std::string fullName;
+			if (auto* fn = il->GetFunction(); fn != nullptr) {
+				fnName = fn->Name();
+				fullName = fn->FullName();
+			}
+			if (auto folded = engine.OnCall(fnName, fullName); folded.has_value())
+				il->SetFoldedExpr(std::move(folded->expr), folded->isCallSummary, folded->targetAddr);
+			break;
+		}
+		case ILInstr::GdtCall:
+		case ILInstr::ClosureCall:
+		case ILInstr::CallLeafRuntime:
+			engine.OnCall("", "");
+			break;
+		case ILInstr::Unknown: {
+			const cs_insn* ins = findCsInsn(ilPtr->Start(), asmCursor);
+			if (!ins || !ins->detail)
+				break;
+			const auto& a64 = ins->detail->arm64;
+			switch (ins->id) {
+			case ARM64_INS_DMB:
+			case ARM64_INS_CMP:
+			case ARM64_INS_CMN:
+			case ARM64_INS_TST:
+			case ARM64_INS_NOP:
+			case ARM64_INS_CBZ:
+			case ARM64_INS_CBNZ:
+			case ARM64_INS_TBZ:
+			case ARM64_INS_TBNZ:
+				break;
+			case ARM64_INS_B:
+				if (a64.cc == ARM64_CC_INVALID || a64.cc == ARM64_CC_AL || a64.cc == ARM64_CC_NV)
+					engine.ResetBlock();
+				break;
+			case ARM64_INS_RET:
+			case ARM64_INS_BR:
+			case ARM64_INS_BLR:
+			case ARM64_INS_BL:
+				engine.ResetBlock();
+				break;
+			case ARM64_INS_MOV:
+				if (a64.op_count == 2 && a64.operands[0].type == ARM64_OP_REG && a64.operands[1].type == ARM64_OP_REG) {
+					const A64::Register dst{ a64.operands[0].reg };
+					if (a64.operands[1].reg == CSREG_DART_NULL) {
+						engine.OnLoadValue(static_cast<int>(dst), "Null");
+					}
+					else if (a64.operands[1].reg == ARM64_REG_XZR || a64.operands[1].reg == ARM64_REG_WZR) {
+						engine.OnLoadValue(static_cast<int>(dst), "0", false, {}, 0);
+					}
+					else {
+						const A64::Register src{ a64.operands[1].reg };
+						engine.OnMoveReg(static_cast<int>(dst), static_cast<int>(src), regNameSafe(src));
+					}
+				}
+				else if (a64.op_count >= 1 && a64.operands[0].type == ARM64_OP_REG) {
+					engine.OnClobberReg(static_cast<int>(A64::Register{ a64.operands[0].reg }));
+				}
+				break;
+			case ARM64_INS_STR:
+			case ARM64_INS_STUR:
+				if (a64.op_count == 2 && a64.operands[0].type == ARM64_OP_REG && a64.operands[1].type == ARM64_OP_MEM && a64.operands[1].mem.index == ARM64_REG_INVALID) {
+					const A64::Register src{ a64.operands[0].reg };
+					if (a64.operands[1].mem.base == CSREG_DART_FP)
+						engine.OnStackStoreFp(a64.operands[1].mem.disp, static_cast<int>(src), regNameSafe(src));
+					else if (a64.operands[1].mem.base == CSREG_DART_SP)
+						engine.OnStackStoreSp(a64.operands[1].mem.disp, static_cast<int>(src), regNameSafe(src));
+				}
+				break;
+			case ARM64_INS_STP:
+				if (a64.op_count == 3 && a64.operands[0].type == ARM64_OP_REG && a64.operands[1].type == ARM64_OP_REG && a64.operands[2].type == ARM64_OP_MEM && a64.operands[2].mem.index == ARM64_REG_INVALID) {
+					const A64::Register r0{ a64.operands[0].reg };
+					const A64::Register r1{ a64.operands[1].reg };
+					const int64_t step = static_cast<int64_t>(GetCsRegSize(a64.operands[0].reg));
+					if (a64.operands[2].mem.base == CSREG_DART_FP) {
+						engine.OnStackStoreFp(a64.operands[2].mem.disp, static_cast<int>(r0), regNameSafe(r0));
+						engine.OnStackStoreFp(a64.operands[2].mem.disp + step, static_cast<int>(r1), regNameSafe(r1));
+					}
+					else if (a64.operands[2].mem.base == CSREG_DART_SP) {
+						engine.OnStackStoreSp(a64.operands[2].mem.disp, static_cast<int>(r0), regNameSafe(r0));
+						engine.OnStackStoreSp(a64.operands[2].mem.disp + step, static_cast<int>(r1), regNameSafe(r1));
+					}
+				}
+				break;
+			case ARM64_INS_LDR:
+			case ARM64_INS_LDUR:
+				if (a64.op_count == 2 && a64.operands[0].type == ARM64_OP_REG) {
+					const A64::Register dst{ a64.operands[0].reg };
+					if (a64.operands[1].type == ARM64_OP_MEM && a64.operands[1].mem.index == ARM64_REG_INVALID) {
+						if (a64.operands[1].mem.base == CSREG_DART_FP) {
+							engine.OnStackLoadFp(static_cast<int>(dst), a64.operands[1].mem.disp);
+							break;
+						}
+						if (a64.operands[1].mem.base == CSREG_DART_SP) {
+							engine.OnStackLoadSp(static_cast<int>(dst), a64.operands[1].mem.disp);
+							break;
+						}
+					}
+					engine.OnClobberReg(static_cast<int>(dst));
+				}
+				break;
+			case ARM64_INS_LDP:
+				if (a64.op_count == 3 && a64.operands[0].type == ARM64_OP_REG && a64.operands[1].type == ARM64_OP_REG) {
+					const A64::Register r0{ a64.operands[0].reg };
+					const A64::Register r1{ a64.operands[1].reg };
+					const int64_t step = static_cast<int64_t>(GetCsRegSize(a64.operands[0].reg));
+					if (a64.operands[2].type == ARM64_OP_MEM && a64.operands[2].mem.index == ARM64_REG_INVALID) {
+						if (a64.operands[2].mem.base == CSREG_DART_FP) {
+							engine.OnStackLoadFp(static_cast<int>(r0), a64.operands[2].mem.disp);
+							engine.OnStackLoadFp(static_cast<int>(r1), a64.operands[2].mem.disp + step);
+							break;
+						}
+						if (a64.operands[2].mem.base == CSREG_DART_SP) {
+							engine.OnStackLoadSp(static_cast<int>(r0), a64.operands[2].mem.disp);
+							engine.OnStackLoadSp(static_cast<int>(r1), a64.operands[2].mem.disp + step);
+							break;
+						}
+					}
+					engine.OnClobberReg(static_cast<int>(r0));
+					engine.OnClobberReg(static_cast<int>(r1));
+				}
+				break;
+			default:
+				if (a64.op_count >= 1 && a64.operands[0].type == ARM64_OP_REG) {
+					if (a64.operands[0].reg == CSREG_DART_SP)
+						engine.OnSpAdjust();
+					else if (ins->id != ARM64_INS_STRB && ins->id != ARM64_INS_STRH && ins->id != ARM64_INS_STURB && ins->id != ARM64_INS_STURH && ins->id != ARM64_INS_STLR && ins->id != ARM64_INS_STLRB && ins->id != ARM64_INS_STLRH)
+						engine.OnClobberReg(static_cast<int>(A64::Register{ a64.operands[0].reg }));
+				}
+				break;
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	MergeClosureContextCaptures(closureContexts, engine.CapturedClosures());
+	fnInfo->closureCtxAccesses = engine.ClosureCtxAccesses();
 }
 
 void CodeAnalyzer::asm2il(DartFunction* dartFn, AsmInstructions& asm_insns)
 {
-	FunctionAnalyzer analyzer{ dartFn->GetAnalyzedData(), dartFn, asm_insns, app };
+	FunctionAnalyzer analyzer{ dartFn->GetAnalyzedData(), dartFn, asm_insns, app, closureContexts };
 	analyzer.asm2il();
 }
 	

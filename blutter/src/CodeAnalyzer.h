@@ -1,6 +1,7 @@
 #pragma once
 #include "Disassembler.h"
 #include "il.h"
+#include "LiteralFolder.h"
 #include <array>
 
 // forward declaration
@@ -187,6 +188,7 @@ public:
 	// type argument from ArgumentsDescriptor
 	A64::Register typeArgumentReg;
 	int32_t typeArgumentLocalOffset{ 0 };
+	std::vector<ClosureContextAccess> closureCtxAccesses;
 
 	void InitState() { state = std::make_unique<AnalyzingState>(stackSize); }
 	void DestroyState() { state.release(); }
@@ -214,6 +216,8 @@ private:
 	
 	// implementation is specific to architecture
 	void asm2il(DartFunction* dartFn, AsmInstructions& asm_insns);
+	void annotateClosureContexts();
 
 	DartApp& app;
+	ClosureContextTable closureContexts;
 };

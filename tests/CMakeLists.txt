@@ -27,3 +27,8 @@ foreach(compressed IN ITEMS 0 1)
     target_compile_definitions(${target} PRIVATE TEST_COMPRESSED=${compressed})
     add_test(NAME ${target} COMMAND ${target})
 endforeach()
+
+add_executable(literal_folder test_literal_folder.cpp)
+target_compile_features(literal_folder PRIVATE cxx_std_20)
+target_include_directories(literal_folder PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../blutter/src")
+add_test(NAME literal_folder COMMAND literal_folder)

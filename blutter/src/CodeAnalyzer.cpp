@@ -31,6 +31,68 @@ void CodeAnalyzer::AnalyzeAll()
 			}
 		}
 	}
+
+	annotateClosureContexts();
+}
+
+void CodeAnalyzer::annotateClosureContexts()
+{
+	if (closureContexts.empty())
+		return;
+
+	const int64_t ctxVar0Offset = static_cast<int64_t>(dart::Context::variable_offset(0) - dart::kHeapObjectTag);
+	const int64_t elemSize = static_cast<int64_t>(dart::kCompressedWordSize);
+
+	for (auto lib : app.libs) {
+		if (lib->isInternal)
+			continue;
+		for (auto cls : lib->classes) {
+			for (auto dartFn : cls->Functions()) {
+				auto* data = dartFn->GetAnalyzedData();
+				if (!data)
+					continue;
+				auto ctxIt = closureContexts.find(dartFn->Address());
+				if (ctxIt == closureContexts.end())
+					continue;
+				const auto& slotMap = ctxIt->second;
+				for (const auto& acc : data->closureCtxAccesses) {
+					if (acc.ilIndex >= data->il_insns.size())
+						continue;
+					auto slotIt = slotMap.find(acc.offset);
+					if (slotIt == slotMap.end() || !slotIt->second.has_value() || slotIt->second->empty())
+						continue;
+					const std::string tag = "ctx." + *slotIt->second;
+					auto* il = data->il_insns[acc.ilIndex].get();
+					switch (il->Kind()) {
+					case ILInstr::LoadArrayElement:
+						static_cast<LoadArrayElementInstr*>(il)->SetComment(tag);
+						break;
+					case ILInstr::StoreArrayElement:
+						static_cast<StoreArrayElementInstr*>(il)->SetComment(tag);
+						break;
+					case ILInstr::LoadField:
+						static_cast<LoadFieldInstr*>(il)->SetComment(tag);
+						break;
+					case ILInstr::StoreField:
+						static_cast<StoreFieldInstr*>(il)->SetComment(tag);
+						break;
+					default:
+						break;
+					}
+				}
+				for (auto& ilPtr : data->il_insns) {
+					if (ilPtr->Kind() != ILInstr::Call)
+						continue;
+					auto* call = static_cast<CallInstr*>(ilPtr.get());
+					if (call->FoldedExpr().empty())
+						continue;
+					std::string rewritten = RewriteClosureCtxExpr(call->FoldedExpr(), slotMap, ctxVar0Offset, elemSize);
+					if (rewritten != call->FoldedExpr())
+						call->SetFoldedExpr(std::move(rewritten), call->FoldedIsCallSummary(), call->FoldedTargetAddr());
+				}
+			}
+		}
+	}
 }
 
 #endif // NO_CODE_ANALYSIS
