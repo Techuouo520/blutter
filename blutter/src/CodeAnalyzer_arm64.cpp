@@ -3550,6 +3550,9 @@ std::unique_ptr<ILInstr> FunctionAnalyzer::processLoadStore(AsmIterator& insn)
 				//	INSN_ASSERT(ext == ARM64_EXT_SXTW);
 				// TODO: this index is Smi
 			}
+			else if (shift.type == ARM64_SFT_INVALID && shift.value == 0) {
+				// Compiler strength-reduced the index into a pre-scaled byte offset (e.g. add x2, x7, #4).
+			}
 			else {
 				//FATAL("invalid shift for array operation");
 				INSN_ASSERT(shift.value == idxShiftVal);
